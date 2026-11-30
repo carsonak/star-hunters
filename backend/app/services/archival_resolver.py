@@ -30,7 +30,7 @@ from app.services.wise_fallback import fetch_wise_fallback
 from app.utils.astronomy import angular_separation_deg, mjd_to_iso
 
 _logger = get_logger("archival_resolver")
-DEFAULT_ARCHIVAL_BUDGET_SECONDS = _env_float("ARCHIVAL_RESOLVE_BUDGET_S", 18.0)
+DEFAULT_ARCHIVAL_BUDGET_SECONDS = _env_float("ARCHIVAL_RESOLVE_BUDGET_S", 10.0)
 
 
 def merge_pipeline_overlays(
@@ -245,6 +245,7 @@ class ArchivalResolver:
 
             pool = ThreadPoolExecutor(max_workers=1)
             try:
+                spherex_wait = max(0.5, min(7.0, overall_deadline - time.perf_counter()))
                 fut_spherex = pool.submit(
                     self.spherex_cutout_fetcher,
                     ra=ra,
@@ -252,7 +253,6 @@ class ArchivalResolver:
                     fov_arcmin=fov,
                     allow_synthetic_fallback=False,
                 )
-                spherex_wait = max(0.5, min(14.0, overall_deadline - time.perf_counter()))
                 wait_futures([fut_spherex], timeout=spherex_wait)
                 if fut_spherex.done():
                     try:
@@ -290,7 +290,7 @@ class ArchivalResolver:
                         }
                     )
 
-                if coadd.needs_wise_fallback:
+                if coadd.needs_wise_fallback and (overall_deadline - time.perf_counter()) > 0.25:
                     try:
                         wise = self.wise_fallback_fetcher(
                             ra=ra,
@@ -364,7 +364,7 @@ class ArchivalResolver:
                     )
                     return out_manifest, frames
 
-                if not epoch_entries:
+                if not epoch_entries and (overall_deadline - time.perf_counter()) > 0.25:
                     try:
                         sv_epochs = self.skyview_fallback_fetcher(
                             ra=ra,

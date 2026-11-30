@@ -42,8 +42,8 @@ Star Hunters turns this workflow into a fast, browser-based discovery tool with 
 | `IRSA_CONNECT_TIMEOUT_S` | `3.5` | TCP connect timeout (seconds) for upstream IRSA requests. |
 | `IRSA_DISCOVERY_TIMEOUT_S` | `10.0` | Read timeout (seconds) for IRSA SIA/TAP observation discovery. |
 | `IRSA_CUTOUT_TIMEOUT_S` | `8.0` | Read timeout (seconds) per SPHEREx FITS cutout download. |
-| `SPHEREX_INGEST_BUDGET_S` | `16.0` | Total wall-clock budget (seconds) for SPHEREx cutout downloads per patch/spectrum before failing fast or falling back. |
-| `ARCHIVAL_RESOLVE_BUDGET_S` | `18.0` | Shared deadline (seconds) across the `SPHEREx -> WISE -> SkyView` archival fallback chain. |
+| `SPHEREX_INGEST_BUDGET_S` | `8.0` | Total wall-clock budget (seconds) for SPHEREx cutout downloads per patch/spectrum before failing fast or falling back. |
+| `ARCHIVAL_RESOLVE_BUDGET_S` | `10.0` | Shared fail-fast deadline (seconds) across the `SPHEREx -> WISE -> SkyView` archival fallback chain. |
 | `IRSA_CIRCUIT_COOLDOWN_S` | `45.0` | Cooldown duration (seconds) for the shared IRSA outage circuit breaker. |
 | `PORT` | `8000` | HTTP listen port for FastAPI / Uvicorn. |
 

@@ -1039,7 +1039,7 @@ class StarHuntersBackendService:
             )
 
             if self.enable_archival_data:
-                archival_timeout_s = _env_float("ARCHIVAL_RESOLVE_BUDGET_S", 18.0) + 6.0
+                archival_timeout_s = _env_float("ARCHIVAL_RESOLVE_BUDGET_S", 10.0) + 2.0
 
                 async def _resolve_in_cpu_pool(
                     fallback_frames: dict[str, bytes],

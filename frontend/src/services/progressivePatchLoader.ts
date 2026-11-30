@@ -78,8 +78,8 @@ export interface LiveFlowOptions {
   };
 }
 
-export const CATALOGS_FETCH_TIMEOUT_MS = 15_000;
-export const SKY_PATCH_FETCH_TIMEOUT_MS = 28_000;
+export const CATALOGS_FETCH_TIMEOUT_MS = 12_000;
+export const SKY_PATCH_FETCH_TIMEOUT_MS = 15_000;
 export const FRAME_FETCH_TIMEOUT_MS = 15_000;
 export const PRESET_FETCH_TIMEOUT_MS = 15_000;
 
