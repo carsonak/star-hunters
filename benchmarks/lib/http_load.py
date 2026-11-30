@@ -86,7 +86,7 @@ async def fetch_patch_and_frames(
     await timed_get(
         client,
         "/api/v1/catalogs",
-        {"ra": ra, "dec": dec, "fov": 5.0, "live_catalogs": "false"},
+        {"ra": ra, "dec": dec, "fov": 5.0, "live_catalogs": "true"},
         records,
         catalogs_endpoint,
         headers=user_headers,
@@ -94,7 +94,7 @@ async def fetch_patch_and_frames(
     patch_resp = await timed_get(
         client,
         "/api/v1/sky-patch",
-        {"ra": ra, "dec": dec, "fov": 5.0, "live_catalogs": "false"},
+        {"ra": ra, "dec": dec, "fov": 5.0, "live_catalogs": "true"},
         records,
         sky_patch_endpoint,
         headers=user_headers,

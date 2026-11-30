@@ -1,105 +1,57 @@
-# Star Hunters Benchmarks & Stress-Test Suite
+# Star Hunters Stress-Test & Resource-Profiling Suite
 
-This directory (maintained on the fork) contains reproducible backend, client-engine, and cache-saturation stress benchmarks for **Star Hunters** (`FastAPI` + `SpatialSqliteCache` + `React/TypeScript` pixel & astrometry engines).
+This directory (maintained strictly on `star-hunters-fork`) contains the airgapped, production-fidelity backend stress-test and per-function RAM/CPU profiling suite for **Star Hunters** (`FastAPI` + `SpatialSqliteCache` + SPHEREx/WISE/SkyView/Gaia/SIMBAD pipeline).
+
+## Key Architecture
+
+- **100% Airgapped Loopback HTTP/1.1 Replay (`lib/upstream_replay.py`):**
+  Serves synthetic, full-fidelity multi-extension SPHEREx Level-2 FITS (`PRIMARY`, `IMAGE`, `FLAGS` 32-bit, `VARIANCE`, `ZODI`, `WCS-WAVE` with rotated `TAN-SIP` WCS and `HIERARCH` cards at native `80×80` `6.15"/px` resolution), WISE W1/W2 `.fits`/`.fits.gz`, NASA SkyView DSS2 `.fits` plates, and SIMBAD/Gaia IVOA TAP JSON over loopback HTTP/1.1 keep-alive sockets in a separate OS process. The backend executes **100% of its unmodified production HTTP + FITS/WCS/ZODI/SLRU code path** while blocking any external network access.
+- **Isolated Per-Function `VmHWM` RAM & Concurrent Co-add Profiler (`profile_resources.py`):**
+  Spawns a fresh Python child process per pipeline stage and across `1..N` concurrent co-adds to measure exact C/NumPy/Astropy/SciPy physical peak RSS deltas (`VmHWM` + 2ms `/proc/self/status` polling) and `tracemalloc` heap peaks without glibc `malloc`-arena cross-talk.
+- **Fast Pre-Built Tier Snapshots + 5×5 Stress Matrix (`run_stress_test.py`):**
+  Pre-warms checkpoints for `ram_75`, `ram_97`, `db_75`, and `db_97` in one progressive pass and restores each `(Concurrency × Tier)` cell in-place (~0.15s, zero Uvicorn restarts) with controlled cold-miss frontier churn, live per-function thread-CPU attribution (`CLOCK_THREAD_CPUTIME_ID`), and **Little's Law** human concurrency / arrival ceilings.
+
+---
 
 ## Directory Layout
 
-- `lib/` — Shared modular helpers (`paths.py`, `host.py`, `telemetry.py`, `instrumentation.py`, `http_load.py`).
-- `results/` *(git-ignored)* — Generated JSON metrics, Markdown reports, and server `.log` files.
-- `data/` *(git-ignored)* — Generated SQLite databases (`bench_cache.db`, `stress_cache.db`), prewarm snapshots, and `stress_dataset/`.
-
-## Prerequisites
-
-1. **Backend Python environment** (from the repository root):
-   ```bash
-   cd backend
-   python3 -m venv .venv
-   .venv/bin/pip install -r requirements.txt
-   cd ..
-   ```
-   *(If `httpx` is not already installed in your environment, run `backend/.venv/bin/pip install httpx`.)*
-
-2. **Node.js 22+** (required only for the TypeScript client-side engine benchmark `run_client_benchmark.mjs`, which uses native Node TypeScript stripping):
-   ```bash
-   node -v  # v22+
-   ```
-
-3. **Alternate backend target (optional):**
-   By default, the Python scripts test `<repo>/backend`. To benchmark a separate backend directory or worktree, pass `--backend-dir <path>` or set `STAR_HUNTERS_BACKEND_DIR=<path>`.
+- `generate_stress_dataset.py` — Builds `sky_patches_catalog.json`, `cutout_templates.npz`, and `action_library.json`.
+- `profile_resources.py` — Isolated fresh-subprocess per-function & concurrent-coadd `VmHWM` RAM/CPU profiler.
+- `run_stress_test.py` — 5×5 step-load & cache-saturation runner (`C = 2,6,15,25,40` × `ram_75,ram_97,db_75,db_97,db_125`).
+- `CLI_HANDOFF.md` — Exact execution guide for running the suite cleanly from Antigravity CLI (`agy`).
+- `lib/` — Modular helpers (`host.py`, `http_load.py`, `instrumentation.py`, `paths.py`, `telemetry.py`, `upstream_replay.py`).
+- `results/` *(git-ignored)* — JSON payloads, Markdown reports, and server `.log` files.
+- `data/` *(git-ignored)* — Generated dataset, SQLite DBs, and temporary tier snapshots.
 
 ---
 
-## 1. Multi-Configuration 3-Minute Backend Benchmark (`run_benchmark.py`)
+## Quick Start
 
-Simulates realistic user waves arriving at **20 connections/minute** over **180 seconds** (`60` sessions per phase, `60s–140s` staying time, capped at `25` concurrent users) across two phases:
-- **Run 1 (Cold):** Starts with an empty SQLite + RAM cache (`0` prewarmed entries).
-- **Run 2 (Prewarmed):** Prewarms showcase targets and runs against the populated cache.
+### 1. Generate the Production-Fidelity Dataset
 
 ```bash
-# Inspect available host RAM, disk, and recommended resource matrix
-backend/.venv/bin/python benchmarks/run_benchmark.py --probe-resources
-
-# Run the full multi-configuration matrix (or pass --configs "name:vcpus:coadd_workers:ram_mb:sqlite_mb")
-backend/.venv/bin/python benchmarks/run_benchmark.py --matrix
+# Default 512 MB SQLite cap (~241 unique patches across 5 sky regimes + 80x80 MEF templates)
+../star-hunters-main/backend/.venv/bin/python benchmarks/generate_stress_dataset.py --sqlite-max-mb 512
 ```
 
-Outputs are written to `benchmarks/results/benchmark_results.json` and `benchmarks/results/bench_server_<config>.log`, with SQLite databases stored in `benchmarks/data/bench_cache.db`.
-
----
-
-## 2. Client Engine & Fly.io `$5/Month` Ceiling Calculator (`run_client_benchmark.mjs`)
-
-Benchmarks `ClientPatchCache` hit rates (`64`, `128`, `192` entry capacities), `decodeDetectorBinaryBuffer` (`float16`), `renderEpochBuffersToRgba`, `projectSkySin`, and `detectAndTrackBodiesAtClick`, and combines them with `benchmarks/results/benchmark_results.json` to produce a multi-configuration Fly.io `$5/month` sustainability report:
+### 2. Run the Isolated Per-Function & Per-Coadd `VmHWM` RAM Profiler
 
 ```bash
-node benchmarks/run_client_benchmark.mjs
+../star-hunters-main/backend/.venv/bin/python benchmarks/profile_resources.py --iterations 3
 ```
 
-Outputs are written to `benchmarks/results/benchmark_report.md` and `benchmarks/results/benchmark_results.json`.
+Outputs `benchmarks/results/resource_profile.json` and `benchmarks/results/resource_profile_report.md`.
 
----
-
-## 3. 5×5 Step-Load & Cache-Saturation Stress Test (`generate_stress_dataset.py` + `run_stress_test.py`)
-
-Measures raw server throughput, latency percentiles (`mean`, `p50`, `p95`, `p99`), CPU/RSS/disk I/O, and cache eviction behavior with **zero artificial client sleeps** across **5 concurrency stages** (`C = 2, 6, 15, 25, 40`) × **5 cache saturation tiers** (`ram_75`, `ram_97`, `db_75`, `db_97`, `db_125`).
-- `ram_75`, `ram_97`: Zero-eviction baselines sized to `75%` and `97%` of `in_memory_mb`.
-- `db_75`, `db_97`: Disk-backed SQLite tiers sized to `75%` and `97%` of `sqlite_max_mb` (RAM evicts only).
-- `db_125`: Overflow eviction tier at `125%` of `sqlite_max_mb` (both RAM and SQLite evictions).
-
-### Step A: Generate the Realistic Sky Dataset & Action Library
-
-Each wire-ready `gzip_float16` sky patch occupies **`~1.23 MB`** in SQLite. You can size the dataset by SQLite cap (`125%` auto-sizing), explicit target MB, or explicit patch count:
+### 3. Run the 5×5 Stress & Function-Attribution Matrix
 
 ```bash
-# Default proportional local test: 125% of 512 MB SQLite cap (~640 MB / 520 unique sky patches)
-backend/.venv/bin/python benchmarks/generate_stress_dataset.py --sqlite-max-mb 512
+# Full 5x5 matrix at 0ms upstream latency (raw hardware limits) + linked resource profile:
+../star-hunters-main/backend/.venv/bin/python benchmarks/run_stress_test.py \
+  --in-memory-mb 192 --sqlite-max-mb 512 --with-profile
 
-# Or size for full 4 GB Fly.io SQLite cap / custom target MB / exact patch count:
-# backend/.venv/bin/python benchmarks/generate_stress_dataset.py --sqlite-max-mb 4096
-# backend/.venv/bin/python benchmarks/generate_stress_dataset.py --target-size-mb 5120
-# backend/.venv/bin/python benchmarks/generate_stress_dataset.py --num-patches 5000
+# Optional: simulate realistic WAN latency (e.g. 180ms RTT, triggering hedged WISE/SkyView):
+../star-hunters-main/backend/.venv/bin/python benchmarks/run_stress_test.py \
+  --in-memory-mb 192 --sqlite-max-mb 512 --upstream-latency-ms 180
 ```
 
-This creates `benchmarks/data/stress_dataset/` containing `sky_patches_catalog.json`, `cutout_templates.npz`, and `action_library.json` (`670` unique parameterized actions across `12` weighted user-flow archetypes).
-
-### Step B: Run the Stress Test
-
-```bash
-# Quick smoke check (C = 2, 4 at ram_75, db_125 with snapshot pre-warming)
-backend/.venv/bin/python benchmarks/run_stress_test.py --smoke-test
-
-# Full 5x5 matrix (C = 2,6,15,25,40 x ram_75,ram_97,db_75,db_97,db_125, 50 users/tier)
-backend/.venv/bin/python benchmarks/run_stress_test.py \
-  --in-memory-mb 192 --sqlite-max-mb 512
-```
-
-Useful flags:
-- `--ram-ratio <float>`: Derive `in-memory-mb` automatically from `sqlite-max-mb * ram-ratio` (e.g., `--ram-ratio 0.25`, `0.375`, `0.50`) to sweep optimal RAM:SQLite ratios.
-- `--auto-clamp`: Clamps `in-memory-mb` and `sqlite-max-mb` to safe host headroom on memory- or disk-constrained machines.
-- `--vcpus <N>`: Pin and size dynamic coadd workers (`N - max(1, N // 3)`) to `<N>` cores (default: all host cores).
-- `--stages "2,6,15"` / `--tiers "ram_75,db_97,db_125"` / `--users-per-tier 80`: Customize matrix dimensions.
-- `--no-prewarm`: Start each concurrency stage from a completely cold empty DB instead of restoring the `ram_75` snapshot.
-- `--no-reset-between-stages`: Carry SQLite/RAM state across concurrency stages instead of restoring the snapshot before each concurrency level.
-- `--backend-dir <path>`: Point the stress server at an alternate backend checkout.
-
-Outputs are written to `benchmarks/results/stress_test_results.json`, `benchmarks/results/stress_test_report.md`, and `benchmarks/results/stress_server.log`, with SQLite databases stored under `benchmarks/data/`.
+Outputs `benchmarks/results/stress_test_results.json` and `benchmarks/results/stress_test_report.md`.

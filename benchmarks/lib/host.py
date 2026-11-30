@@ -15,9 +15,9 @@ from lib.paths import DATA_DIR
 
 
 def compute_dynamic_coadd_workers(cpu_cores: int) -> int:
-    """Reserve ``max(1, total // 3)`` cores for I/O/asyncio (~2/3 allocated to CPU coadds)."""
+    """Reserve 1 core (<6 vCPUs) or 2 cores (>=6 vCPUs) for I/O/asyncio; rest to CPU coadds."""
     total = max(1, int(cpu_cores))
-    reserved = max(1, total // 3)
+    reserved = 1 if total < 6 else 2
     return max(1, total - reserved)
 
 
