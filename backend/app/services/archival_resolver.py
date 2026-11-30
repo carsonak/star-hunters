@@ -243,9 +243,7 @@ class ArchivalResolver:
             fov_deg = float(fov) / 60.0
             target_header = self.wcs_header_builder(ra, dec, fov_deg)
 
-            pool = ThreadPoolExecutor(max_workers=3)
-            fut_wise = None
-            fut_skyview = None
+            pool = ThreadPoolExecutor(max_workers=1)
             try:
                 fut_spherex = pool.submit(
                     self.spherex_cutout_fetcher,
@@ -254,62 +252,20 @@ class ArchivalResolver:
                     fov_arcmin=fov,
                     allow_synthetic_fallback=False,
                 )
-                wait_futures([fut_spherex], timeout=0.15)
-                spherex_fast_ok = False
-                fast_coadd = None
+                spherex_wait = max(0.5, min(14.0, overall_deadline - time.perf_counter()))
+                wait_futures([fut_spherex], timeout=spherex_wait)
                 if fut_spherex.done():
                     try:
                         cutouts = fut_spherex.result()
-                        fast_coadd = self.spherex_coadder(cutouts, ra, dec, fov_deg)
-                        spherex_fast_ok = (
-                            len(fast_coadd.epochs) >= 2 and not fast_coadd.needs_wise_fallback
-                        )
-                    except Exception:
-                        fast_coadd = None
-                        spherex_fast_ok = False
-
-                if not spherex_fast_ok:
-                    fut_wise = pool.submit(
-                        self.wise_fallback_fetcher,
-                        ra=ra,
-                        dec=dec,
-                        fov_arcmin=fov,
-                        target_wcs_header=target_header,
-                    )
-                    wait_futures([fut_wise], timeout=0.15)
-                    wise_fast_ok = False
-                    if fut_wise.done():
-                        try:
-                            fut_wise.result()
-                            wise_fast_ok = True
-                        except Exception:
-                            wise_fast_ok = False
-                    if not wise_fast_ok:
-                        fut_skyview = pool.submit(
-                            self.skyview_fallback_fetcher,
-                            ra=ra,
-                            dec=dec,
-                            fov_arcmin=fov,
-                            target_wcs_header=target_header,
-                        )
-
-                if fast_coadd is not None:
-                    coadd = fast_coadd
-                else:
-                    spherex_wait = max(0.5, min(14.0, overall_deadline - time.perf_counter()))
-                    wait_futures([fut_spherex], timeout=spherex_wait)
-                    if fut_spherex.done():
-                        try:
-                            cutouts = fut_spherex.result()
-                        except Exception as exc:
-                            fallback_errors.append(f"SPHEREx:{type(exc).__name__}")
-                            cutouts = []
-                    else:
-                        fallback_errors.append("SPHEREx:TimeoutError")
-                        fut_spherex.cancel()
+                    except Exception as exc:
+                        fallback_errors.append(f"SPHEREx:{type(exc).__name__}")
                         cutouts = []
+                else:
+                    fallback_errors.append("SPHEREx:TimeoutError")
+                    fut_spherex.cancel()
+                    cutouts = []
 
-                    coadd = self.spherex_coadder(cutouts, ra, dec, fov_deg)
+                coadd = self.spherex_coadder(cutouts, ra, dec, fov_deg)
 
                 epoch_entries: list[dict[str, Any]] = []
                 actual_frames: dict[str, bytes] = {}
@@ -336,16 +292,12 @@ class ArchivalResolver:
 
                 if coadd.needs_wise_fallback:
                     try:
-                        if fut_wise is None:
-                            wise = self.wise_fallback_fetcher(
-                                ra=ra,
-                                dec=dec,
-                                fov_arcmin=fov,
-                                target_wcs_header=target_header,
-                            )
-                        else:
-                            wise_wait = max(0.5, min(8.0, overall_deadline - time.perf_counter()))
-                            wise = fut_wise.result(timeout=wise_wait)
+                        wise = self.wise_fallback_fetcher(
+                            ra=ra,
+                            dec=dec,
+                            fov_arcmin=fov,
+                            target_wcs_header=target_header,
+                        )
                         wise_data_name = "wise_fallback.bin"
                         wise_flags_name = "wise_fallback_flags.bin"
                         actual_frames[wise_data_name] = wise.detector_buffer
@@ -414,16 +366,12 @@ class ArchivalResolver:
 
                 if not epoch_entries:
                     try:
-                        if fut_skyview is None:
-                            sv_epochs = self.skyview_fallback_fetcher(
-                                ra=ra,
-                                dec=dec,
-                                fov_arcmin=fov,
-                                target_wcs_header=target_header,
-                            )
-                        else:
-                            sv_wait = max(2.0, overall_deadline - time.perf_counter())
-                            sv_epochs = fut_skyview.result(timeout=sv_wait)
+                        sv_epochs = self.skyview_fallback_fetcher(
+                            ra=ra,
+                            dec=dec,
+                            fov_arcmin=fov,
+                            target_wcs_header=target_header,
+                        )
                         sv_entries: list[dict[str, Any]] = []
                         sv_frames: dict[str, bytes] = {}
                         sv_mjds: list[float] = []

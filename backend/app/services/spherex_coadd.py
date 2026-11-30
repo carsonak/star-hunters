@@ -221,14 +221,66 @@ def _detector_index(cutout: SpherexCutout) -> int:
     return detector - 1
 
 
+_CELESTIAL_WCS_KEYS = frozenset(
+    {
+        "WCSAXES",
+        "CTYPE1",
+        "CTYPE2",
+        "CUNIT1",
+        "CUNIT2",
+        "CRPIX1",
+        "CRPIX2",
+        "CRVAL1",
+        "CRVAL2",
+        "CDELT1",
+        "CDELT2",
+        "CD1_1",
+        "CD1_2",
+        "CD2_1",
+        "CD2_2",
+        "PC1_1",
+        "PC1_2",
+        "PC2_1",
+        "PC2_2",
+        "CROTA1",
+        "CROTA2",
+        "LONPOLE",
+        "LATPOLE",
+        "RADESYS",
+        "EQUINOX",
+        "A_ORDER",
+        "B_ORDER",
+        "AP_ORDER",
+        "BP_ORDER",
+    }
+)
+
+
+def _celestial_wcs_signature(
+    sanitized: dict[str, Any],
+    shape: tuple[int, int],
+) -> tuple[Any, ...]:
+    """Build a cache key from celestial WCS/SIP keywords only (ignoring BANDPASS/DETECTOR)."""
+    wcs_items = tuple(
+        sorted(
+            (k, repr(v))
+            for k, v in sanitized.items()
+            if k in _CELESTIAL_WCS_KEYS or k.startswith(("A_", "B_", "AP_", "BP_", "PV1_", "PV2_"))
+        )
+    )
+    return (shape, wcs_items)
+
+
 def _source_wcs_and_signature(
     cutout: SpherexCutout,
     shape: tuple[int, int],
+    *,
+    sanitized: dict[str, Any] | None = None,
 ) -> tuple[WCS, tuple[Any, ...]]:
     """Extract a validated celestial Astropy WCS and cache signature from a cutout header."""
+    hdr = sanitized if sanitized is not None else sanitized_fits_wcs_header(cutout.header)
     try:
-        sanitized = sanitized_fits_wcs_header(cutout.header)
-        source_wcs = WCS(sanitized).celestial
+        source_wcs = WCS(hdr).celestial
     except Exception as exc:
         raise SpherexCoaddError(
             f"Cutout {cutout.bandpass} at MJD {cutout.mjd_obs} has an invalid WCS header."
@@ -237,8 +289,7 @@ def _source_wcs_and_signature(
         raise SpherexCoaddError(
             f"Cutout {cutout.bandpass} at MJD {cutout.mjd_obs} has no celestial WCS."
         )
-    sig = (shape, tuple(sorted((str(k), repr(v)) for k, v in sanitized.items())))
-    return source_wcs, sig
+    return source_wcs, _celestial_wcs_signature(hdr, shape)
 
 
 def _reproject_cutout(
@@ -256,16 +307,19 @@ def _reproject_cutout(
     image = np.asarray(cutout.clean_image, dtype=np.float32)
     variance = np.asarray(cutout.variance, dtype=np.float32)
     flags = np.asarray(cutout.flags_mask, dtype=np.uint8)
-    source_wcs, sig = _source_wcs_and_signature(cutout, (int(image.shape[0]), int(image.shape[1])))
+    shape = (int(image.shape[0]), int(image.shape[1]))
+    sanitized = sanitized_fits_wcs_header(cutout.header)
+    sig = _celestial_wcs_signature(sanitized, shape)
 
     cached_coords = coord_cache.get(sig) if coord_cache is not None else None
     if cached_coords is None:
+        source_wcs, sig = _source_wcs_and_signature(cutout, shape, sanitized=sanitized)
         if target_world is None:
             world_ra, world_dec = target_wcs.pixel_to_world_values(_TARGET_X_GRID, _TARGET_Y_GRID)
         else:
             world_ra, world_dec = target_world
         x_in, y_in = source_wcs.world_to_pixel_values(world_ra, world_dec)
-        in_h, in_w = int(image.shape[0]), int(image.shape[1])
+        in_h, in_w = shape
         in_bounds = (
             np.isfinite(x_in)
             & np.isfinite(y_in)
@@ -274,8 +328,8 @@ def _reproject_cutout(
             & (y_in >= -0.5)
             & (y_in <= in_h - 0.5)
         )
-        y_in_safe = np.where(in_bounds, y_in, 0.0)
-        x_in_safe = np.where(in_bounds, x_in, 0.0)
+        y_in_safe = np.where(in_bounds, y_in, 0.0).astype(np.float32, copy=False)
+        x_in_safe = np.where(in_bounds, x_in, 0.0).astype(np.float32, copy=False)
         yi = np.clip(np.rint(y_in_safe).astype(np.intp), 0, max(0, in_h - 1))
         xi = np.clip(np.rint(x_in_safe).astype(np.intp), 0, max(0, in_w - 1))
         cached_coords = (y_in_safe, x_in_safe, in_bounds, yi, xi)
@@ -430,17 +484,19 @@ def coadd_spherex_epochs(
         tuple[Any, ...],
         tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     ] = {}
-    epochs = [
-        coadd_spherex_epoch(
-            cluster,
-            target_header,
-            epoch_id=f"pass_{index + 1}",
-            _target_wcs=target_wcs,
-            _target_world=target_world,
-            _coord_cache=coord_cache,
+    epochs = []
+    for index, cluster in enumerate(clusters):
+        epochs.append(
+            coadd_spherex_epoch(
+                cluster,
+                target_header,
+                epoch_id=f"pass_{index + 1}",
+                _target_wcs=target_wcs,
+                _target_world=target_world,
+                _coord_cache=coord_cache,
+            )
         )
-        for index, cluster in enumerate(clusters)
-    ]
+        coord_cache.clear()
     baseline = float(ordered[-1].mjd_obs) - float(ordered[0].mjd_obs) if len(ordered) >= 2 else 0.0
     multi_epoch = len(epochs) >= 2
     return SpherexCoaddResult(

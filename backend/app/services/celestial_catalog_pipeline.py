@@ -241,12 +241,24 @@ class AutomatedCelestialPipeline:
         Returns:
             Tuple of ``(records, status_tag)``.
         """
-        hit = self._read_cached_region_sync(source, ra_deg, dec_deg, radius_deg, allow_stale=False)
+        hit = await asyncio.to_thread(
+            self._read_cached_region_sync,
+            source,
+            ra_deg,
+            dec_deg,
+            radius_deg,
+            allow_stale=False,
+        )
         if hit is not None:
             return hit
         if not allow_live:
-            stale = self._read_cached_region_sync(
-                source, ra_deg, dec_deg, radius_deg, allow_stale=True
+            stale = await asyncio.to_thread(
+                self._read_cached_region_sync,
+                source,
+                ra_deg,
+                dec_deg,
+                radius_deg,
+                allow_stale=True,
             )
             return stale if stale is not None else ([], "cache_only")
 
@@ -280,7 +292,8 @@ class AutomatedCelestialPipeline:
             time.perf_counter() - t0,
         )
         if records:
-            self.cache.put_cached_catalog_region(
+            await asyncio.to_thread(
+                self.cache.put_cached_catalog_region,
                 source,
                 ra_deg,
                 dec_deg,
@@ -290,7 +303,14 @@ class AutomatedCelestialPipeline:
             )
             return records, f"live:{provider}"
 
-        stale = self._read_cached_region_sync(source, ra_deg, dec_deg, radius_deg, allow_stale=True)
+        stale = await asyncio.to_thread(
+            self._read_cached_region_sync,
+            source,
+            ra_deg,
+            dec_deg,
+            radius_deg,
+            allow_stale=True,
+        )
         return stale if stale is not None else ([], provider)
 
     async def resolve_live_horizons_for_body(
@@ -477,14 +497,7 @@ class AutomatedCelestialPipeline:
             ``most_solar_system``, and ``source_status``.
         """
         radius_deg = self.fov_to_radius_deg(fov_arcmin)
-        needs_transient_client = (
-            allow_live
-            and self.http_client is None
-            and (
-                self._read_cached_region_sync("simbad", ra_deg, dec_deg, radius_deg) is None
-                or self._read_cached_region_sync("gaia_dr3", ra_deg, dec_deg, radius_deg) is None
-            )
-        )
+        needs_transient_client = allow_live and self.http_client is None
         if needs_transient_client:
             async with self._http_client_scope() as active_client:
                 (simbad_rows, simbad_status), (gaia_rows, gaia_status) = await asyncio.gather(
@@ -500,7 +513,8 @@ class AutomatedCelestialPipeline:
                 self.get_simbad_region(ra_deg, dec_deg, radius_deg, allow_live=allow_live),
                 self.get_gaia_region(ra_deg, dec_deg, radius_deg, allow_live=allow_live),
             )
-        return self.assemble_patch_objects(
+        return await asyncio.to_thread(
+            self.assemble_patch_objects,
             ra_deg=ra_deg,
             dec_deg=dec_deg,
             radius_deg=radius_deg,

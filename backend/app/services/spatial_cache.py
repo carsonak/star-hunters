@@ -685,13 +685,22 @@ class SpatialSqliteCache:
         precision: Literal["float32", "float16"] = "float32",
     ) -> tuple[bytes, str] | None:
         """Fetch a pre-gzipped binary frame solely from the in-process RAM LRU cache."""
-        if precision == "float16" and not filename.endswith("_flags.bin"):
-            return None
-        dtype_header = "uint8" if filename.endswith("_flags.bin") else "float32"
+        dtype_header = "uint8" if filename.endswith("_flags.bin") else precision
         cached_gz = self._mem_cache.get(f"frame_gz:{grid_key}:{filename}:{dtype_header}")
         if cached_gz is None:
             return None
         return cached_gz, dtype_header
+
+    def put_frame_gzip_memory(
+        self,
+        grid_key: str,
+        filename: str,
+        precision: Literal["float32", "float16"],
+        gz_bytes: bytes,
+    ) -> None:
+        """Store a gzipped binary frame in ``_mem_cache`` without duplicating SQLite rows."""
+        dtype_header = "uint8" if filename.endswith("_flags.bin") else precision
+        self._mem_cache.put(f"frame_gz:{grid_key}:{filename}:{dtype_header}", gz_bytes)
 
     def get_manifest(self, grid_key: str, *, allow_stale: bool = False) -> dict[str, Any] | None:
         """Fetch a cached sky-patch manifest, rehydrating deduplicated catalog overlays.
@@ -758,6 +767,15 @@ class SpatialSqliteCache:
         if payload is not None:
             payload["query"]["cached"] = True
         return payload
+
+    def put_catalogs_memory(self, grid_key: str, payload: dict[str, Any]) -> None:
+        """Store a validated ``CatalogsResponse`` in ``_mem_cache`` without touching SQLite."""
+        cached_payload = copy.copy(payload)
+        cached_payload["query"] = {**payload["query"], "cached": True}
+        self._mem_cache.put(
+            f"catalogs:{grid_key}",
+            self._encode_ttl_mem_entry(time.time(), cached_payload),
+        )
 
     def _read_encoded_frame_from_sqlite(
         self, grid_key: str, filename: str, encoding: str
@@ -832,14 +850,14 @@ class SpatialSqliteCache:
         Returns:
             Tuple of ``(gzip_bytes, dtype_header)``, or ``None`` if missing or ``float16``.
         """
-        if precision == "float16" and not filename.endswith("_flags.bin"):
-            return None
-        dtype_header = "uint8" if filename.endswith("_flags.bin") else "float32"
-        target_encoding = "gzip_uint8" if dtype_header == "uint8" else "gzip_float32"
+        dtype_header = "uint8" if filename.endswith("_flags.bin") else precision
         gz_key = f"frame_gz:{grid_key}:{filename}:{dtype_header}"
         cached_gz = self._mem_cache.get(gz_key)
         if cached_gz is not None:
             return cached_gz, dtype_header
+        if precision == "float16" and not filename.endswith("_flags.bin"):
+            return None
+        target_encoding = "gzip_uint8" if dtype_header == "uint8" else "gzip_float32"
 
         blob = self._read_encoded_frame_from_sqlite(grid_key, filename, target_encoding)
         if blob is None:

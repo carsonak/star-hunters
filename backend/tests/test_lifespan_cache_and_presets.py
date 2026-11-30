@@ -633,7 +633,8 @@ class LifespanCacheAndPresetsTests(unittest.TestCase):
         grid_key = manifest["query"]["grid_key"]
         client = TestClient(create_app(service))
 
-        # Float16 is converted on-the-fly from cached float32 without polluting RAM LRU with float16
+        # First float16 request converts from float32 and caches gzip_float16 in RAM LRU;
+        # second request hits RAM LRU (0 conversions); third reconverts after RAM clear.
         with patch(
             "app.services.backend_service.convert_float32_bytes_to_float16_bytes",
             wraps=convert_float32_bytes_to_float16_bytes,
@@ -648,13 +649,14 @@ class LifespanCacheAndPresetsTests(unittest.TestCase):
                 params={"precision": "float16"},
                 headers={"Accept-Encoding": "gzip"},
             )
+            self.assertEqual(mock_f16.call_count, 1)
             self.cache._mem_cache.clear()
             r3 = client.get(
                 f"/api/v1/frames/{grid_key}/pass_1.bin",
                 params={"precision": "float16"},
                 headers={"Accept-Encoding": "gzip"},
             )
-            self.assertEqual(mock_f16.call_count, 3)
+            self.assertEqual(mock_f16.call_count, 2)
 
         self.assertEqual(r1.status_code, 200)
         self.assertEqual(r2.status_code, 200)
@@ -667,9 +669,9 @@ class LifespanCacheAndPresetsTests(unittest.TestCase):
         self.assertEqual(len(r1.content), BINARY_DETECTOR_FLOAT16_BYTES)
         self.assertEqual(r1.content, r2.content)
         self.assertEqual(r1.content, r3.content)
-        # _mem_cache holds canonical float32 only—never float16 or uncompressed frame_raw
+        # _mem_cache caches float32 + lazy float16 gzip blobs; frame_raw is never stored
         self.assertIsNotNone(self.cache._mem_cache.get(f"frame_gz:{grid_key}:pass_1.bin:float32"))
-        self.assertIsNone(self.cache._mem_cache.get(f"frame_gz:{grid_key}:pass_1.bin:float16"))
+        self.assertIsNotNone(self.cache._mem_cache.get(f"frame_gz:{grid_key}:pass_1.bin:float16"))
         self.assertIsNone(self.cache._mem_cache.get(f"frame_raw:{grid_key}:pass_1.bin"))
 
         identity_resp = client.get(
@@ -1417,6 +1419,75 @@ class LifespanCacheAndPresetsTests(unittest.TestCase):
             self.assertEqual(violations, [])
         finally:
             lock_cache.close()
+
+    def test_zenith_bridge_falls_back_to_gmst_when_iers_fails(self) -> None:
+        from unittest.mock import patch
+
+        from app.services.zenith_bridge import compute_zenith_icrs
+
+        with patch(
+            "app.services.zenith_bridge.SkyCoord", side_effect=RuntimeError("IERSRangeError")
+        ):
+            payload = compute_zenith_icrs(
+                lat=34.05,
+                lon=-118.25,
+                iso_time="2026-11-21T12:00:00Z",
+                use_astropy=True,
+            )
+        self.assertIn("ra", payload["zenith_icrs"])
+        self.assertIn("dec", payload["zenith_icrs"])
+
+    def test_coadd_coord_cache_ignores_non_wcs_detector_headers(self) -> None:
+        import numpy as np
+
+        from app.services.spherex_coadd import _reproject_cutout, build_target_wcs_header
+        from app.services.spherex_fits import SpherexCutout
+
+        hdr1 = build_target_wcs_header(120.0, 20.0, 5.0 / 60.0)
+        hdr1["BANDPASS"] = "SPHEREx-D1"
+        hdr1["DETECTOR"] = 1
+        hdr2 = dict(hdr1)
+        hdr2["BANDPASS"] = "SPHEREx-D2"
+        hdr2["DETECTOR"] = 2
+
+        arr = np.ones((32, 32), dtype=np.float32)
+        var = np.full((32, 32), 0.1, dtype=np.float32)
+        flg = np.zeros((32, 32), dtype=np.uint8)
+        c1 = SpherexCutout(arr, var, arr, flg, 60500.0, "SPHEREx-D1", header=hdr1)
+        c2 = SpherexCutout(arr, var, arr, flg, 60500.0, "SPHEREx-D2", header=hdr2)
+
+        from astropy.wcs import WCS
+
+        target_wcs = WCS(build_target_wcs_header(120.0, 20.0, 5.0 / 60.0)).celestial
+        coord_cache: dict[object, object] = {}
+        _reproject_cutout(c1, target_wcs, coord_cache=coord_cache)
+        _reproject_cutout(c2, target_wcs, coord_cache=coord_cache)
+        self.assertEqual(len(coord_cache), 1)
+
+    def test_float16_gzip_cached_in_ram_lru_without_sqlite_duplication(self) -> None:
+        meta = SHOWCASE_TARGETS["wise_0855"]
+        manifest = build_sky_patch_manifest_payload(
+            ra=meta["ra"], dec=meta["dec"], fov_arcmin=5.0, slug="wise_0855"
+        )
+        frames = generate_synthetic_epoch_frames(slug="wise_0855", manifest=manifest)
+        grid_key, ra_q, dec_q = compute_grid_key(meta["ra"], meta["dec"], 5.0)
+        self.cache.put_sky_patch(grid_key, ra_q, dec_q, 5.0, manifest, frames)
+
+        svc = StarHuntersBackendService(cache=self.cache, enable_archival_data=False)
+        self.assertIsNone(self.cache.peek_frame_gzip_memory(grid_key, "pass_1.bin", "float16"))
+        body1, hdr1 = svc.get_frame_bytes(grid_key, "pass_1.bin", "float16", accept_gzip=True)
+        self.assertEqual(hdr1["X-Binary-Dtype"], "float16")
+        peeked = self.cache.peek_frame_gzip_memory(grid_key, "pass_1.bin", "float16")
+        self.assertIsNotNone(peeked)
+        assert peeked is not None
+        self.assertEqual(peeked[0], body1)
+        self.assertEqual(peeked[1], "float16")
+
+        with self.cache.connection() as conn:
+            f16_rows = conn.execute(
+                "SELECT COUNT(*) FROM binary_frames WHERE encoding = 'gzip_float16'"
+            ).fetchone()[0]
+        self.assertEqual(int(f16_rows), 0)
 
 
 if __name__ == "__main__":

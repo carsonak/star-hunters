@@ -774,10 +774,12 @@ class StarHuntersBackendService:
         loop = asyncio.get_running_loop()
         grid_key, _, _ = compute_grid_key(ra, dec, fov)
         cached_catalogs = self.cache.peek_catalogs_memory(grid_key)
-        if cached_catalogs is None:
-            cached_catalogs = await loop.run_in_executor(
-                self._io_executor, self.cache.get_catalogs, grid_key
-            )
+        if cached_catalogs is not None:
+            _logger.info("Catalogs cache hit for %s", grid_key)
+            return cached_catalogs
+        cached_catalogs = await loop.run_in_executor(
+            self._io_executor, self.cache.get_catalogs, grid_key
+        )
         if cached_catalogs is not None:
             _logger.info("Catalogs cache hit for %s", grid_key)
             validate_catalogs_response(cached_catalogs)
@@ -807,6 +809,7 @@ class StarHuntersBackendService:
                 "catalog_overlays": merged["catalog_overlays"],
             }
             validate_catalogs_response(response)
+            self.cache.put_catalogs_memory(grid_key, response)
             return response
 
         return await self._run_singleflight(
@@ -1246,7 +1249,7 @@ class StarHuntersBackendService:
             KeyError: If ``filename`` does not exist in cache or synthetic fallback.
         """
         is_flags = filename.endswith("_flags.bin")
-        if accept_gzip and (precision == "float32" or is_flags):
+        if accept_gzip:
             cached_gz = self.cache.get_frame_gzip(grid_key, filename, precision=precision)
             if cached_gz is not None:
                 gz_bytes, dtype_header = cached_gz
@@ -1298,6 +1301,8 @@ class StarHuntersBackendService:
         if accept_gzip:
             compress_lvl = 1 if dtype_header == "float16" else 3
             body = gzip.compress(body, compresslevel=compress_lvl)
+            if dtype_header == "float16" and not is_flags:
+                self.cache.put_frame_gzip_memory(grid_key, filename, "float16", body)
             headers["Content-Encoding"] = "gzip"
             headers["Vary"] = "Accept-Encoding"
         return body, headers
@@ -1310,7 +1315,7 @@ class StarHuntersBackendService:
         accept_gzip: bool = False,
     ) -> tuple[bytes, dict[str, str]]:
         """Serve RAM LRU frame hits synchronously; offload SQLite/conversion to ``_io_executor``."""
-        if accept_gzip and (precision == "float32" or filename.endswith("_flags.bin")):
+        if accept_gzip:
             peeked = self.cache.peek_frame_gzip_memory(grid_key, filename, precision=precision)
             if peeked is not None:
                 gz_bytes, dtype_header = peeked

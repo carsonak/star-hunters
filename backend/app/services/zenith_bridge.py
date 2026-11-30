@@ -140,13 +140,16 @@ def compute_zenith_icrs(
     dt, iso_out = _parse_utc_timestamp(iso_time)
 
     if use_astropy and HAS_ASTROPY:
-        obs_time = Time(dt)
-        location = EarthLocation(lat=lat * u.deg, lon=lon * u.deg, height=0 * u.m)
-        altaz = AltAz(alt=90.0 * u.deg, az=0.0 * u.deg, obstime=obs_time, location=location)
-        zenith_icrs = SkyCoord(altaz).transform_to(ICRS())
-        ra_deg = round(float(zenith_icrs.ra.deg) % 360.0, 4) % 360.0
-        dec_deg = round(max(-90.0, min(90.0, float(zenith_icrs.dec.deg))), 4)
-        constellation = str(get_constellation(zenith_icrs))
+        try:
+            obs_time = Time(dt)
+            location = EarthLocation(lat=lat * u.deg, lon=lon * u.deg, height=0 * u.m)
+            altaz = AltAz(alt=90.0 * u.deg, az=0.0 * u.deg, obstime=obs_time, location=location)
+            zenith_icrs = SkyCoord(altaz).transform_to(ICRS())
+            ra_deg = round(float(zenith_icrs.ra.deg) % 360.0, 4) % 360.0
+            dec_deg = round(max(-90.0, min(90.0, float(zenith_icrs.dec.deg))), 4)
+            constellation = str(get_constellation(zenith_icrs))
+        except Exception:
+            ra_deg, dec_deg, constellation = _compute_zenith_gmst_fallback(lat, lon, dt)
     else:
         ra_deg, dec_deg, constellation = _compute_zenith_gmst_fallback(lat, lon, dt)
 
