@@ -54,7 +54,16 @@ from lib.instrumentation import (
     register_bench_stats_route,
     seed_benchmark_ephemeris,
 )
-from lib.paths import DATA_DIR, RESULTS_DIR, ensure_runtime_dirs, resolve_backend_dir
+from lib.paths import (
+    DATA_DIR,
+    RESULTS_DIR,
+    archive_dated_results,
+    ensure_runtime_dirs,
+    get_git_commit_short,
+    resolve_backend_dir,
+    utc_iso_now,
+    utc_timestamp_slug,
+)
 from lib.telemetry import ProcTelemetrySampler
 from lib.upstream_replay import ReplayServerProcess, install_loopback_upstream_redirect
 
@@ -800,6 +809,10 @@ def build_stress_report(payload: dict[str, Any]) -> str:
         f"# {len(concurrencies)}×{len(tiers)} Production-Fidelity Stress & Resource Report",
         "",
         (
+            f"- **Generated:** `{payload.get('generated_at_utc', 'unknown')}` "
+            f"(commit `{payload.get('git_commit', 'unknown')}`)"
+        ),
+        (
             f"- **Target Configuration:** `{cfg['vcpus']}` vCPUs "
             f"(`{cfg['coadd_workers']}` coadd workers + `{io_reserved}` I/O+asyncio core(s)), "
             f"`{cfg['in_memory_cache_mb']} MB` RAM LRU, `{cfg['sqlite_max_cache_mb']} MB` "
@@ -1299,7 +1312,10 @@ def main() -> int:
                 else 5.5
             )
 
+            stamp = utc_timestamp_slug()
             payload: dict[str, Any] = {
+                "generated_at_utc": utc_iso_now(),
+                "git_commit": get_git_commit_short(),
                 "config": {
                     "vcpus": vcpus,
                     "coadd_workers": coadd_workers,
@@ -1326,9 +1342,10 @@ def main() -> int:
             if not args.smoke_test:
                 RESULTS_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
                 REPORT_PATH.write_text(build_stress_report(payload), encoding="utf-8")
+                archive_dir = archive_dated_results([RESULTS_PATH, REPORT_PATH], stamp=stamp)
                 print(
                     f"[stress] Completed in {suite_elapsed_s}s. "
-                    f"Saved {RESULTS_PATH} and {REPORT_PATH}",
+                    f"Saved {RESULTS_PATH} and {REPORT_PATH} (archived to {archive_dir})",
                     flush=True,
                 )
             else:

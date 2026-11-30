@@ -30,7 +30,16 @@ from pathlib import Path
 from typing import Any
 
 from lib.host import compute_dynamic_coadd_workers, pick_free_port
-from lib.paths import DATA_DIR, RESULTS_DIR, ensure_runtime_dirs, resolve_backend_dir
+from lib.paths import (
+    DATA_DIR,
+    RESULTS_DIR,
+    archive_dated_results,
+    ensure_runtime_dirs,
+    get_git_commit_short,
+    resolve_backend_dir,
+    utc_iso_now,
+    utc_timestamp_slug,
+)
 from lib.upstream_replay import ReplayServerProcess, install_loopback_upstream_redirect
 
 DEFAULT_DATASET_DIR = DATA_DIR / "stress_dataset"
@@ -377,6 +386,10 @@ def build_profile_markdown(payload: dict[str, Any]) -> str:
     lines = [
         "# Isolated Per-Function & Concurrent Co-add Resource Profile",
         "",
+        (
+            f"- **Generated:** `{payload.get('generated_at_utc', 'unknown')}` "
+            f"(commit `{payload.get('git_commit', 'unknown')}`)"
+        ),
         f"- **Host Cores:** `{cfg['host_vcpus']}` (`max_coadds = {cfg['default_coadd_workers']}`)",
         f"- **Dataset:** `{cfg['dataset_dir']}` (`iterations = {cfg['iterations']}` per stage)",
         "- **Methodology:** Each row runs inside a **fresh isolated Python subprocess** against",
@@ -482,7 +495,10 @@ def run_resource_profile(
             s_metrics = _spawn_probe("concurrent_coadd_scaling", conc=k, iters=1)
             scaling_results.append(s_metrics)
 
+    stamp = utc_timestamp_slug()
     payload = {
+        "generated_at_utc": utc_iso_now(),
+        "git_commit": get_git_commit_short(),
         "config": {
             "host_vcpus": host_cpus,
             "default_coadd_workers": default_coadds,
@@ -494,7 +510,11 @@ def run_resource_profile(
     }
     PROFILE_JSON_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     PROFILE_MD_PATH.write_text(build_profile_markdown(payload), encoding="utf-8")
-    print(f"[profile] Saved {PROFILE_JSON_PATH} and {PROFILE_MD_PATH}", flush=True)
+    archive_dir = archive_dated_results([PROFILE_JSON_PATH, PROFILE_MD_PATH], stamp=stamp)
+    print(
+        f"[profile] Saved {PROFILE_JSON_PATH} and {PROFILE_MD_PATH} (archived to {archive_dir})",
+        flush=True,
+    )
     return payload
 
 
