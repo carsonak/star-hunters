@@ -358,6 +358,16 @@ async def _warm_patches(
         limits=httpx.Limits(max_connections=max(32, concurrency * 6)),
     ) as client:
 
+        async def _get_retry(url: str, *, params: dict[str, Any], hdrs: dict[str, str] | None = None) -> httpx.Response:
+            for attempt in range(3):
+                try:
+                    return await client.get(url, params=params, headers=hdrs)
+                except httpx.TransportError:
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(0.05 * (attempt + 1))
+            raise AssertionError("unreachable")
+
         async def _worker() -> None:
             while True:
                 try:
@@ -368,7 +378,7 @@ async def _warm_patches(
                     "X-Forwarded-For": "10.250.0.1",
                     "User-Agent": "StarHuntersPrewarm/1",
                 }
-                await client.get(
+                await _get_retry(
                     "/api/v1/catalogs",
                     params={
                         "ra": patch["ra"],
@@ -376,9 +386,9 @@ async def _warm_patches(
                         "fov": 5.0,
                         "live_catalogs": "true",
                     },
-                    headers=headers,
+                    hdrs=headers,
                 )
-                pr = await client.get(
+                pr = await _get_retry(
                     "/api/v1/sky-patch",
                     params={
                         "ra": patch["ra"],
@@ -386,7 +396,7 @@ async def _warm_patches(
                         "fov": 5.0,
                         "live_catalogs": "true",
                     },
-                    headers=headers,
+                    hdrs=headers,
                 )
                 if warm_frames and pr.status_code == 200:
                     manifest = pr.json()
@@ -397,7 +407,7 @@ async def _warm_patches(
                         if ep.get("flags_mask_url"):
                             urls.append((ep["flags_mask_url"], {}))
                     if urls:
-                        await asyncio.gather(*(client.get(u, params=p) for u, p in urls))
+                        await asyncio.gather(*(_get_retry(u, params=p) for u, p in urls))
 
         await asyncio.gather(*(_worker() for _ in range(max(1, concurrency))))
 
