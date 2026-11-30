@@ -1489,6 +1489,50 @@ class LifespanCacheAndPresetsTests(unittest.TestCase):
             ).fetchone()[0]
         self.assertEqual(int(f16_rows), 0)
 
+    def test_archival_resolver_hedges_wise_only_after_spherex_grace_window(self) -> None:
+        import time
+        from unittest.mock import patch
+
+        from app.services.archival_resolver import ArchivalResolver
+
+        events: list[tuple[str, float]] = []
+        t_start = time.monotonic()
+
+        def slow_spherex(**_kw: object) -> list[object]:
+            events.append(("spherex_start", time.monotonic() - t_start))
+            time.sleep(0.25)
+            return []
+
+        def fast_wise(**_kw: object) -> object:
+            events.append(("wise_start", time.monotonic() - t_start))
+            raise RuntimeError("wise_stub")
+
+        manifest = build_sky_patch_manifest_payload(ra=120.0, dec=20.0, fov_arcmin=5.0)
+        resolver = ArchivalResolver(
+            spherex_cutout_fetcher=slow_spherex,
+            wise_fallback_fetcher=fast_wise,
+            skyview_fallback_fetcher=lambda **_kw: [],
+        )
+        with (
+            patch("app.services.archival_resolver.DEFAULT_SPHEREX_HEDGE_DELAY_SECONDS", 0.05),
+            patch("app.services.archival_resolver.DEFAULT_ARCHIVAL_BUDGET_SECONDS", 0.4),
+        ):
+            resolver.resolve_archival_patch_sync(
+                manifest=manifest,
+                grid_key="ra120.00_dec20.00_fov5.0",
+                ra=120.0,
+                dec=20.0,
+                fov=5.0,
+                fallback_frames={},
+            )
+
+        names = [e[0] for e in events]
+        self.assertIn("spherex_start", names)
+        self.assertIn("wise_start", names)
+        wise_t = dict(events)["wise_start"]
+        self.assertGreaterEqual(wise_t, 0.04)
+        self.assertLess(wise_t, 0.22)
+
 
 if __name__ == "__main__":
     unittest.main()

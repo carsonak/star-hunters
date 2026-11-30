@@ -31,6 +31,7 @@ from app.utils.astronomy import angular_separation_deg, mjd_to_iso
 
 _logger = get_logger("archival_resolver")
 DEFAULT_ARCHIVAL_BUDGET_SECONDS = _env_float("ARCHIVAL_RESOLVE_BUDGET_S", 10.0)
+DEFAULT_SPHEREX_HEDGE_DELAY_SECONDS = _env_float("SPHEREX_HEDGE_DELAY_S", 3.0)
 
 
 def merge_pipeline_overlays(
@@ -243,9 +244,11 @@ class ArchivalResolver:
             fov_deg = float(fov) / 60.0
             target_header = self.wcs_header_builder(ra, dec, fov_deg)
 
-            pool = ThreadPoolExecutor(max_workers=1)
+            pool = ThreadPoolExecutor(max_workers=2)
+            fut_wise = None
             try:
                 spherex_wait = max(0.5, min(7.0, overall_deadline - time.perf_counter()))
+                hedge_delay = min(DEFAULT_SPHEREX_HEDGE_DELAY_SECONDS, spherex_wait)
                 fut_spherex = pool.submit(
                     self.spherex_cutout_fetcher,
                     ra=ra,
@@ -253,7 +256,21 @@ class ArchivalResolver:
                     fov_arcmin=fov,
                     allow_synthetic_fallback=False,
                 )
-                wait_futures([fut_spherex], timeout=spherex_wait)
+                wait_futures([fut_spherex], timeout=hedge_delay)
+                if not fut_spherex.done():
+                    # SPHEREx hasn't completed within the grace window: hedge-start WISE
+                    # in parallel while waiting the remaining SPHEREx budget.
+                    fut_wise = pool.submit(
+                        self.wise_fallback_fetcher,
+                        ra=ra,
+                        dec=dec,
+                        fov_arcmin=fov,
+                        target_wcs_header=target_header,
+                    )
+                    remaining_spherex = max(0.0, spherex_wait - hedge_delay)
+                    if remaining_spherex > 0.0:
+                        wait_futures([fut_spherex], timeout=remaining_spherex)
+
                 if fut_spherex.done():
                     try:
                         cutouts = fut_spherex.result()
@@ -292,12 +309,16 @@ class ArchivalResolver:
 
                 if coadd.needs_wise_fallback and (overall_deadline - time.perf_counter()) > 0.25:
                     try:
-                        wise = self.wise_fallback_fetcher(
-                            ra=ra,
-                            dec=dec,
-                            fov_arcmin=fov,
-                            target_wcs_header=target_header,
-                        )
+                        if fut_wise is None:
+                            wise = self.wise_fallback_fetcher(
+                                ra=ra,
+                                dec=dec,
+                                fov_arcmin=fov,
+                                target_wcs_header=target_header,
+                            )
+                        else:
+                            wise_wait = max(0.5, overall_deadline - time.perf_counter())
+                            wise = fut_wise.result(timeout=wise_wait)
                         wise_data_name = "wise_fallback.bin"
                         wise_flags_name = "wise_fallback_flags.bin"
                         actual_frames[wise_data_name] = wise.detector_buffer
