@@ -142,7 +142,6 @@ def run_stress_server(
     install_loopback_upstream_redirect(replay_url)
 
     import uvicorn
-    from fastapi import Request
 
     from app.main import create_app
     from app.services import catalog_clients as cc_mod
@@ -173,8 +172,7 @@ def run_stress_server(
     register_bench_stats_route(app, cache, stats_lock, stats, include_evictions=True)
 
     @app.post("/internal/bench-save-snapshot")
-    async def bench_save_snapshot(request: Request) -> dict[str, Any]:
-        payload = await request.json()
+    async def bench_save_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
         dst = Path(str(payload["snapshot_path"]))
         with cache.connection() as conn:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -183,8 +181,7 @@ def run_stress_server(
         return {"saved": str(dst)}
 
     @app.post("/internal/bench-restore-snapshot")
-    async def bench_restore_snapshot(request: Request) -> dict[str, Any]:
-        payload = await request.json()
+    async def bench_restore_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
         src_raw = payload.get("snapshot_path")
         service.cancel_background_tasks()
         cache.close()

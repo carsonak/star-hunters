@@ -18,7 +18,6 @@ This directory (maintained strictly on `star-hunters-fork`) contains the airgapp
 - `generate_stress_dataset.py` — Builds `sky_patches_catalog.json`, `cutout_templates.npz`, and `action_library.json`.
 - `profile_resources.py` — Isolated fresh-subprocess per-function & concurrent-coadd `VmHWM` RAM/CPU profiler.
 - `run_stress_test.py` — 5×5 step-load & cache-saturation runner (`C = 2,6,15,25,40` × `ram_75,ram_97,db_75,db_97,db_125`).
-- `CLI_HANDOFF.md` — Exact execution guide for running the suite cleanly from Antigravity CLI (`agy`).
 - `lib/` — Modular helpers (`host.py`, `http_load.py`, `instrumentation.py`, `paths.py`, `telemetry.py`, `upstream_replay.py`).
 - `results/` *(git-ignored)* — JSON payloads, Markdown reports, and server `.log` files.
 - `data/` *(git-ignored)* — Generated dataset, SQLite DBs, and temporary tier snapshots.
