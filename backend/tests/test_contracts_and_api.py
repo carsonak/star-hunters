@@ -710,7 +710,7 @@ class TestPhase0ContractsAndBackend(unittest.TestCase):
         fly_cfg = tomllib.loads((repo_root / "fly.toml").read_text(encoding="utf-8"))
         self.assertEqual(fly_cfg["primary_region"], "iad")
         self.assertEqual(fly_cfg["env"]["SQLITE_DB_PATH"], "/data/spherex_cache.db")
-        self.assertEqual(fly_cfg["env"]["IN_MEMORY_CACHE_MB"], "512")
+        self.assertEqual(fly_cfg["env"]["IN_MEMORY_CACHE_MB"], "1024")
         self.assertEqual(fly_cfg["env"]["SQLITE_MAX_CACHE_MB"], "1536")
         self.assertEqual(fly_cfg["http_service"]["auto_stop_machines"], "suspend")
         self.assertEqual(fly_cfg["http_service"]["min_machines_running"], 0)

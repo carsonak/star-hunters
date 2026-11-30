@@ -63,7 +63,8 @@ from app.utils.astronomy import datetime_to_mjd
 
 _logger = get_logger("backend")
 
-DEFAULT_COLD_MISS_RATE_LIMIT_PER_MIN = 30
+DEFAULT_COLD_MISS_RATE_LIMIT_PER_MIN = 12
+DEFAULT_GLOBAL_COLD_MISS_RATE_LIMIT_PER_MIN = 50
 # CPU priority tiers (lower value = higher priority):
 # Interactive click-to-extract spectrum requests get higher priority than heavier
 # multi-epoch sky-patch archival co-adds so user clicks stay responsive even when
@@ -189,32 +190,63 @@ class ColdMissRateLimitError(Exception):
 
 
 class ColdMissRateLimiter:
-    """Thread-safe per-IP 60s sliding-window rate limiter for uncached cold synthesis misses."""
+    """Thread-safe per-IP and global 60s sliding-window rate limiter for cold misses."""
 
-    def __init__(self, limit_per_min: int) -> None:
+    def __init__(
+        self,
+        limit_per_min: int,
+        global_limit_per_min: int = 0,
+    ) -> None:
         self.limit_per_min = max(0, int(limit_per_min))
+        self.global_limit_per_min = max(0, int(global_limit_per_min))
         self._lock = threading.Lock()
         self._events: dict[str, deque[float]] = {}
+        self._global_events: deque[float] = deque()
+        self._recent_dedup: dict[str, float] = {}
 
-    def allow(self, client_ip: str) -> tuple[bool, float]:
-        """Record a cold miss if under quota; return ``(allowed, retry_after_s)``."""
-        if self.limit_per_min <= 0:
+    def allow(self, client_ip: str, *, dedup_key: str | None = None) -> tuple[bool, float]:
+        """Record a cold miss if under per-IP and global quotas."""
+        if self.limit_per_min <= 0 and self.global_limit_per_min <= 0:
             return True, 0.0
         now = time.monotonic()
         cutoff = now - 60.0
         key = client_ip or "unknown"
         with self._lock:
-            if len(self._events) > 4096:
-                stale_ips = [ip for ip, dq in self._events.items() if not dq or dq[-1] <= cutoff]
-                for ip in stale_ips:
-                    self._events.pop(ip, None)
-            dq = self._events.setdefault(key, deque())
-            while dq and dq[0] <= cutoff:
-                dq.popleft()
-            if len(dq) >= self.limit_per_min:
-                retry_after = max(1.0, 60.0 - (now - dq[0]))
-                return False, retry_after
-            dq.append(now)
+            if dedup_key:
+                prev_ts = self._recent_dedup.get(dedup_key)
+                if prev_ts is not None and (now - prev_ts) < 5.0:
+                    return True, 0.0
+                if len(self._recent_dedup) > 4096:
+                    self._recent_dedup = {
+                        k: ts for k, ts in self._recent_dedup.items() if (now - ts) < 5.0
+                    }
+
+            if self.global_limit_per_min > 0:
+                while self._global_events and self._global_events[0] <= cutoff:
+                    self._global_events.popleft()
+                if len(self._global_events) >= self.global_limit_per_min:
+                    retry_after = max(1.0, 60.0 - (now - self._global_events[0]))
+                    return False, retry_after
+
+            if self.limit_per_min > 0:
+                if len(self._events) > 4096:
+                    stale_ips = [
+                        ip for ip, dq in self._events.items() if not dq or dq[-1] <= cutoff
+                    ]
+                    for ip in stale_ips:
+                        self._events.pop(ip, None)
+                dq = self._events.setdefault(key, deque())
+                while dq and dq[0] <= cutoff:
+                    dq.popleft()
+                if len(dq) >= self.limit_per_min:
+                    retry_after = max(1.0, 60.0 - (now - dq[0]))
+                    return False, retry_after
+                dq.append(now)
+
+            if self.global_limit_per_min > 0:
+                self._global_events.append(now)
+            if dedup_key:
+                self._recent_dedup[dedup_key] = now
             return True, 0.0
 
 
@@ -335,7 +367,18 @@ class StarHuntersBackendService:
                 )
             except ValueError:
                 cold_limit = DEFAULT_COLD_MISS_RATE_LIMIT_PER_MIN
-        self._cold_miss_limiter = ColdMissRateLimiter(cold_limit)
+
+        raw_global = os.environ.get("COLD_MISS_GLOBAL_RATE_LIMIT_PER_MIN", "").strip()
+        if cold_limit == 0:
+            global_limit = 0
+        elif raw_global:
+            try:
+                global_limit = max(0, int(raw_global))
+            except ValueError:
+                global_limit = DEFAULT_GLOBAL_COLD_MISS_RATE_LIMIT_PER_MIN
+        else:
+            global_limit = DEFAULT_GLOBAL_COLD_MISS_RATE_LIMIT_PER_MIN
+        self._cold_miss_limiter = ColdMissRateLimiter(cold_limit, global_limit_per_min=global_limit)
         _logger.info(
             "StarHuntersBackendService initialized (enable_archival_data=%s, cpu_workers=%d, "
             "io_workers=%d, cold_miss_limit=%d/min)",
@@ -759,6 +802,7 @@ class StarHuntersBackendService:
         dec: float,
         fov: float = 5.0,
         live_catalogs: bool = True,
+        client_ip: str | None = None,
     ) -> dict[str, Any]:
         """Asynchronously resolve catalog overlays with single-flight coalescing.
 
@@ -767,6 +811,7 @@ class StarHuntersBackendService:
             dec: Field center Declination in degrees.
             fov: Field of view in arcminutes.
             live_catalogs: Whether live SIMBAD/Gaia queries are allowed on cache miss.
+            client_ip: Optional originating client IP for cold-miss rate limiting.
 
         Returns:
             Schema-validated ``CatalogsResponse`` dictionary.
@@ -784,6 +829,28 @@ class StarHuntersBackendService:
             _logger.info("Catalogs cache hit for %s", grid_key)
             validate_catalogs_response(cached_catalogs)
             return cached_catalogs
+
+        sf_key = f"catalogs:{grid_key}:live{int(live_catalogs)}"
+        existing_sf = self._inflight_tasks.get(sf_key)
+        is_coalesced = (
+            existing_sf is not None and not existing_sf.done() and existing_sf.get_loop() is loop
+        )
+        if client_ip and live_catalogs and not is_coalesced:
+            allowed, retry_after_s = self._cold_miss_limiter.allow(
+                client_ip, dedup_key=f"{client_ip}:{grid_key}"
+            )
+            if not allowed:
+                stale_cat = await loop.run_in_executor(
+                    self._io_executor,
+                    functools.partial(self.cache.get_catalogs, grid_key, allow_stale=True),
+                )
+                if stale_cat is not None:
+                    validate_catalogs_response(stale_cat)
+                    return stale_cat
+                raise ColdMissRateLimitError(
+                    retry_after_s=retry_after_s,
+                    limit_per_min=self._cold_miss_limiter.limit_per_min,
+                )
 
         async def _build_catalogs() -> dict[str, Any]:
             manifest = build_sky_patch_manifest_payload(ra=ra, dec=dec, fov_arcmin=fov)
@@ -812,10 +879,7 @@ class StarHuntersBackendService:
             self.cache.put_catalogs_memory(grid_key, response)
             return response
 
-        return await self._run_singleflight(
-            f"catalogs:{grid_key}:live{int(live_catalogs)}",
-            _build_catalogs,
-        )
+        return await self._run_singleflight(sf_key, _build_catalogs)
 
     def get_sky_patch(
         self,
@@ -963,7 +1027,9 @@ class StarHuntersBackendService:
             existing_sf is not None and not existing_sf.done() and existing_sf.get_loop() is loop
         )
         if client_ip and not is_coalesced:
-            allowed, retry_after_s = self._cold_miss_limiter.allow(client_ip)
+            allowed, retry_after_s = self._cold_miss_limiter.allow(
+                client_ip, dedup_key=f"{client_ip}:{grid_key}"
+            )
             if not allowed:
                 if stale_manifest is not None:
                     validate_sky_patch_manifest(stale_manifest)
@@ -1018,17 +1084,25 @@ class StarHuntersBackendService:
             base_manifest = build_sky_patch_manifest_payload(ra=ra, dec=dec, fov_arcmin=fov)
             slug = base_manifest["target_metadata"]["slug"]
 
-            catalog_coro = self._run_singleflight(
-                f"catalog_pipeline:{grid_key}:live{int(live_catalogs)}",
-                lambda: self.catalog_pipeline.resolve_patch_objects(
-                    ra_deg=ra,
-                    dec_deg=dec,
-                    fov_arcmin=fov,
-                    wcs=base_manifest["wcs"],
-                    epochs_meta=base_manifest["epochs"],
-                    allow_live=live_catalogs,
-                ),
-            )
+            async def _resolve_catalog_overlays() -> dict[str, Any]:
+                cached_cats = self.cache.peek_catalogs_memory(grid_key)
+                if cached_cats is not None:
+                    overlays = cached_cats.get("catalog_overlays")
+                    if isinstance(overlays, dict):
+                        return dict(overlays)
+                return await self._run_singleflight(
+                    f"catalog_pipeline:{grid_key}:live{int(live_catalogs)}",
+                    lambda: self.catalog_pipeline.resolve_patch_objects(
+                        ra_deg=ra,
+                        dec_deg=dec,
+                        fov_arcmin=fov,
+                        wcs=base_manifest["wcs"],
+                        epochs_meta=base_manifest["epochs"],
+                        allow_live=live_catalogs,
+                    ),
+                )
+
+            catalog_coro = _resolve_catalog_overlays()
             frames_fut = loop.run_in_executor(
                 self._io_executor,
                 functools.partial(
@@ -1432,7 +1506,9 @@ class StarHuntersBackendService:
             existing_sf is not None and not existing_sf.done() and existing_sf.get_loop() is loop
         )
         if client_ip and not is_coalesced:
-            allowed, retry_after_s = self._cold_miss_limiter.allow(client_ip)
+            allowed, retry_after_s = self._cold_miss_limiter.allow(
+                client_ip, dedup_key=f"{client_ip}:{spectrum_key}"
+            )
             if not allowed:
                 stale_spec = self.cache.peek_spectrum_memory(spectrum_key, allow_stale=True)
                 if stale_spec is None:

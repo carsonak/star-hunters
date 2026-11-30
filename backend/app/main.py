@@ -215,12 +215,21 @@ def create_app(service: StarHuntersBackendService | None = None) -> FastAPI:
         """Return multi-catalog overlays (SIMBAD, Gaia DR3, Solar System) for a sky patch."""
         active_service.cache.record_client_cache_delta(request.headers.get("x-cache-delta"))
         response.headers["Cache-Control"] = "public, max-age=3600"
-        payload = await active_service.get_catalogs_async(
-            ra=ra,
-            dec=dec,
-            fov=fov,
-            live_catalogs=live_catalogs,
-        )
+        client_ip = _extract_client_ip(request)
+        try:
+            payload = await active_service.get_catalogs_async(
+                ra=ra,
+                dec=dec,
+                fov=fov,
+                live_catalogs=live_catalogs,
+                client_ip=client_ip,
+            )
+        except ColdMissRateLimitError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail=str(exc),
+                headers={"Retry-After": str(max(1, math.ceil(exc.retry_after_s)))},
+            ) from exc
         grid_key = str(payload.get("query", {}).get("grid_key", ""))
         remaining_ttl = (
             active_service.cache.peek_remaining_patch_ttl_seconds(grid_key) if grid_key else None

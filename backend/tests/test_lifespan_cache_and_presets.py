@@ -1533,6 +1533,43 @@ class LifespanCacheAndPresetsTests(unittest.TestCase):
         self.assertGreaterEqual(wise_t, 0.04)
         self.assertLess(wise_t, 0.22)
 
+    def test_global_cold_miss_limit_and_catalogs_patch_dedup(self) -> None:
+        from app.services.backend_service import ColdMissRateLimiter
+
+        limiter = ColdMissRateLimiter(limit_per_min=10, global_limit_per_min=2)
+        # Same IP + same grid_key within 5s only consumes 1 quota slot
+        self.assertEqual(limiter.allow("1.2.3.4", dedup_key="1.2.3.4:g1")[0], True)
+        self.assertEqual(limiter.allow("1.2.3.4", dedup_key="1.2.3.4:g1")[0], True)
+        # Different IP consumes 2nd global slot
+        self.assertEqual(limiter.allow("5.6.7.8", dedup_key="5.6.7.8:g2")[0], True)
+        # 3rd distinct cold miss hits global cap even from a fresh IP
+        allowed, retry_s = limiter.allow("9.10.11.12", dedup_key="9.10.11.12:g3")
+        self.assertFalse(allowed)
+        self.assertGreaterEqual(retry_s, 1.0)
+
+    def test_sky_patch_reuses_catalogs_memory_without_duplicate_pipeline_call(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        svc = StarHuntersBackendService(cache=self.cache, enable_archival_data=False)
+        fake_pipeline = {
+            "known_objects": [],
+            "gaia_dr3": [],
+            "most_solar_system": [],
+            "source_status": {
+                "simbad": "ok",
+                "gaia_dr3": "ok",
+                "horizons_ephemeris": "empty_in_fov",
+            },
+        }
+        with patch.object(
+            svc.catalog_pipeline,
+            "resolve_patch_objects",
+            new=AsyncMock(return_value=fake_pipeline),
+        ) as mock_resolve:
+            asyncio.run(svc.get_catalogs_async(ra=44.0, dec=12.0, fov=5.0, live_catalogs=True))
+            asyncio.run(svc.get_sky_patch_async(ra=44.0, dec=12.0, fov=5.0, live_catalogs=True))
+            self.assertEqual(mock_resolve.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
