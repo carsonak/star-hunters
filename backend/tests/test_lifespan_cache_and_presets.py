@@ -746,16 +746,17 @@ class LifespanCacheAndPresetsTests(unittest.TestCase):
 
         from app.services.backend_service import compute_max_concurrent_coadds
 
-        # Readable ~2/3 formula: reserved_for_io = max(1, total // 3)
+        # Reserve 1 core for I/O when total < 6, and cap I/O reservation at 2 cores for >= 6
         self.assertEqual(compute_max_concurrent_coadds(1), 1)
         self.assertEqual(compute_max_concurrent_coadds(2), 1)
         self.assertEqual(compute_max_concurrent_coadds(4), 3)
+        self.assertEqual(compute_max_concurrent_coadds(5), 4)
         self.assertEqual(compute_max_concurrent_coadds(6), 4)
         self.assertEqual(compute_max_concurrent_coadds(7), 5)
         self.assertEqual(compute_max_concurrent_coadds(8), 6)
-        self.assertEqual(compute_max_concurrent_coadds(10), 7)
-        self.assertEqual(compute_max_concurrent_coadds(12), 8)
-        self.assertEqual(compute_max_concurrent_coadds(16), 11)
+        self.assertEqual(compute_max_concurrent_coadds(10), 8)
+        self.assertEqual(compute_max_concurrent_coadds(12), 10)
+        self.assertEqual(compute_max_concurrent_coadds(16), 14)
 
     def test_dual_precision_sqlite_encoding_and_zero_recompression(self) -> None:
         meta = SHOWCASE_TARGETS["wise_0855"]
@@ -1249,6 +1250,173 @@ class LifespanCacheAndPresetsTests(unittest.TestCase):
                 headers={"Authorization": "Bearer secret-bench-token"},
             )
             self.assertEqual(ok.status_code, 200)
+
+    def test_put_sky_patch_preserves_decayed_popularity_across_ttl_refresh_and_exposes_ttl_header(
+        self,
+    ) -> None:
+        ttl_cache = SpatialSqliteCache(
+            db_path=str(self.tmp_path / "refresh_pop.db"),
+            patch_ttl_seconds=120.0,
+        )
+        try:
+            service = StarHuntersBackendService(cache=ttl_cache, enable_archival_data=False)
+            client = TestClient(create_app(service))
+
+            # Visitor 1 populates patch, Visitor 2 & 3 promote it into multi-user SLRU tier
+            for idx in (1, 2, 3):
+                resp = client.get(
+                    "/api/v1/sky-patch",
+                    params={"ra": 55.0, "dec": -12.0, "fov": 5.0, "live_catalogs": False},
+                    headers={"X-Forwarded-For": f"198.51.100.{idx}", "User-Agent": f"UA-{idx}"},
+                )
+                self.assertEqual(resp.status_code, 200)
+                self.assertIn("x-patch-ttl-seconds", {k.lower() for k in resp.headers})
+
+            gk, _, _ = compute_grid_key(55.0, -12.0, 5.0)
+            with ttl_cache.connection() as conn:
+                before = conn.execute(
+                    "SELECT distinct_visitors, popularity_score "
+                    "FROM sky_patches WHERE grid_key = ?",
+                    (gk,),
+                ).fetchone()
+                self.assertEqual(int(before["distinct_visitors"]), 3)
+                self.assertGreater(float(before["popularity_score"]), 2.9)
+
+                # Expire TTL by backdating created_at past 120s
+                conn.execute(
+                    "UPDATE sky_patches SET created_at = ? WHERE grid_key = ?",
+                    (time.time() - 300.0, gk),
+                )
+            ttl_cache._mem_cache.clear()
+
+            # Repeat visitor triggers TTL refresh -> distinct_visitors stays 3, not reset to 1
+            r_refresh = client.get(
+                "/api/v1/sky-patch",
+                params={"ra": 55.0, "dec": -12.0, "fov": 5.0, "live_catalogs": False},
+                headers={"X-Forwarded-For": "198.51.100.1", "User-Agent": "UA-1"},
+            )
+            self.assertEqual(r_refresh.status_code, 200)
+            rem_ttl = int(r_refresh.headers["X-Patch-TTL-Seconds"])
+            self.assertGreaterEqual(rem_ttl, 115)
+            self.assertLessEqual(rem_ttl, 120)
+
+            with ttl_cache.connection() as conn:
+                after = conn.execute(
+                    "SELECT distinct_visitors, popularity_score "
+                    "FROM sky_patches WHERE grid_key = ?",
+                    (gk,),
+                ).fetchone()
+            self.assertEqual(int(after["distinct_visitors"]), 3)
+            self.assertGreater(float(after["popularity_score"]), 2.5)
+        finally:
+            ttl_cache.close()
+
+    def test_spatial_cache_leaf_locks_strict_dag_hierarchy_under_concurrency(self) -> None:
+        """Verify at runtime that leaf locks never nest inside each other or wrap SQLite txns."""
+        import contextlib
+        import threading
+        from collections.abc import Iterator
+
+        lock_cache = SpatialSqliteCache(
+            db_path=str(self.tmp_path / "lock_dag.db"),
+            max_cache_bytes=2_500_000,
+            last_access_update_interval=0.0,
+        )
+        tls = threading.local()
+        violations: list[str] = []
+        violations_guard = threading.Lock()
+
+        def _held_stack() -> list[str]:
+            stack: list[str] | None = getattr(tls, "stack", None)
+            if stack is None:
+                stack = []
+                tls.stack = stack
+            return stack
+
+        class _TrackedLeafLock:
+            def __init__(self, name: str, reentrant: bool = False) -> None:
+                self._name = name
+                self._inner = threading.RLock() if reentrant else threading.Lock()
+
+            def __enter__(self) -> _TrackedLeafLock:
+                stack = _held_stack()
+                other_leafs = [s for s in stack if s != "sqlite_tx" and s != self._name]
+                if other_leafs:
+                    with violations_guard:
+                        violations.append(f"Leaf-to-leaf lock nesting: {stack!r} -> {self._name!r}")
+                self._inner.acquire()
+                stack.append(self._name)
+                return self
+
+            def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+                stack = _held_stack()
+                if stack and stack[-1] == self._name:
+                    stack.pop()
+                self._inner.release()
+
+        lock_cache._mem_cache._lock = _TrackedLeafLock("mem_cache_lock", reentrant=True)  # type: ignore[assignment]
+        lock_cache._visitors_lock = _TrackedLeafLock("visitors_lock")  # type: ignore[assignment]
+        lock_cache._hmac_lock = _TrackedLeafLock("hmac_lock")  # type: ignore[assignment]
+        lock_cache._telemetry_lock = _TrackedLeafLock("telemetry_lock")  # type: ignore[assignment]
+        lock_cache._pool_lock = _TrackedLeafLock("pool_lock")  # type: ignore[assignment]
+
+        orig_connection = lock_cache.connection
+
+        @contextlib.contextmanager
+        def _tracked_connection() -> Iterator[object]:
+            stack = _held_stack()
+            held_leafs = [s for s in stack if s != "sqlite_tx"]
+            if held_leafs:
+                with violations_guard:
+                    violations.append(
+                        f"Inverted lock order (leaf lock held before SQLite tx): {stack!r}"
+                    )
+            stack.append("sqlite_tx")
+            try:
+                with orig_connection() as conn:
+                    yield conn
+            finally:
+                if stack and stack[-1] == "sqlite_tx":
+                    stack.pop()
+
+        lock_cache.connection = _tracked_connection  # type: ignore[method-assign]
+
+        try:
+            meta = SHOWCASE_TARGETS["wise_0855"]
+            manifest = build_sky_patch_manifest_payload(
+                ra=meta["ra"], dec=meta["dec"], fov_arcmin=5.0, slug="wise_0855"
+            )
+            frames = generate_synthetic_epoch_frames(slug="wise_0855", manifest=manifest)
+
+            def _worker(tid: int) -> None:
+                for step in range(4):
+                    ra = (10.0 + tid * 5.0 + step) % 360.0
+                    gk, ra_q, dec_q = compute_grid_key(ra, 15.0, 5.0)
+                    tok = lock_cache.compute_visitor_token(f"10.0.{tid}.{step}", f"UA-{tid}")
+                    lock_cache.record_client_cache_delta("p=2,c=1")
+                    lock_cache.put_sky_patch(gk, ra_q, dec_q, 5.0, manifest, frames, tok)
+                    lock_cache.record_patch_hit(gk, tok)
+                    other_tok = lock_cache.compute_visitor_token(f"10.9.{tid}.{step}", "UA-other")
+                    lock_cache.record_patch_hit(gk, other_tok)
+                    lock_cache.get_manifest(gk)
+                    lock_cache.get_catalogs(gk)
+                    lock_cache.get_frame_gzip(gk, "pass_1.bin", "float32")
+                    lock_cache.record_frame_serve("float32")
+                    lock_cache.put_cached_catalog_region("simbad", ra, 15.0, 0.1, {"items": []})
+                    lock_cache.get_cached_catalog_region("simbad", ra, 15.0, 0.1)
+                    lock_cache.get_cache_stats(top_n=3)
+
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15.0)
+                self.assertFalse(t.is_alive(), "Worker thread deadlocked or timed out")
+
+            lock_cache.clear()
+            self.assertEqual(violations, [])
+        finally:
+            lock_cache.close()
 
 
 if __name__ == "__main__":

@@ -822,3 +822,68 @@ test('ClientPatchCache piggybacks X-Cache-Delta once on subsequent /api/v1/sky-p
   assert.deepEqual(seenPatchHeaders[0], { 'X-Cache-Delta': 'p=0,c=1' });
   assert.equal(seenPatchHeaders[1], null);
 });
+
+test('ClientPatchCache syncs expiresAt passively from X-Patch-TTL-Seconds header without background polling', async () => {
+  const cache = new ClientPatchCache(4);
+  const presetManifest = readPresetManifest('wise_0855');
+  let skyPatchCalls = 0;
+
+  const mockFetch = async (url) => {
+    if (url.startsWith('/api/v1/sky-patch')) {
+      skyPatchCalls += 1;
+      // First response expires almost immediately (0s remaining); second has 3600s remaining
+      const ttlHeader = skyPatchCalls === 1 ? '0' : '3600';
+      return new Response(JSON.stringify(presetManifest), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'X-Patch-TTL-Seconds': ttlHeader },
+      });
+    }
+    if (url.startsWith('/api/v1/catalogs')) {
+      return new Response(
+        JSON.stringify({
+          query: presetManifest.query,
+          wcs: presetManifest.wcs,
+          catalog_overlays: presetManifest.catalog_overlays,
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'X-Patch-TTL-Seconds': '3600' },
+        },
+      );
+    }
+    if (url.includes('_flags.bin')) {
+      return new Response(new Uint8Array(65536), { status: 200 });
+    }
+    return new Response(new Uint8Array(1572864), {
+      status: 200,
+      headers: { 'X-Binary-Dtype': 'float32' },
+    });
+  };
+
+  await loadLiveCoordinatesFlow(75, 20, 5.0, {
+    cache,
+    fetchImpl: mockFetch,
+    onReady: () => {},
+  });
+  assert.equal(skyPatchCalls, 1);
+
+  // Wait 5 ms so Date.now() > expiresAt for the 0s-TTL entry; zero network calls occur while idle
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(skyPatchCalls, 1);
+
+  // Next user-initiated load sees expired entry and revalidates, receiving 3600s TTL
+  await loadLiveCoordinatesFlow(75, 20, 5.0, {
+    cache,
+    fetchImpl: mockFetch,
+    onReady: () => {},
+  });
+  assert.equal(skyPatchCalls, 2);
+
+  // Subsequent load within 3600s is served locally with zero HTTP requests
+  await loadLiveCoordinatesFlow(75, 20, 5.0, {
+    cache,
+    fetchImpl: mockFetch,
+    onReady: () => {},
+  });
+  assert.equal(skyPatchCalls, 2);
+});

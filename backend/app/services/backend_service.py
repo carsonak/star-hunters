@@ -64,6 +64,10 @@ from app.utils.astronomy import datetime_to_mjd
 _logger = get_logger("backend")
 
 DEFAULT_COLD_MISS_RATE_LIMIT_PER_MIN = 30
+# CPU priority tiers (lower value = higher priority):
+# Interactive click-to-extract spectrum requests get higher priority than heavier
+# multi-epoch sky-patch archival co-adds so user clicks stay responsive even when
+# viewport or background prewarm patch jobs saturate the CPU worker pool.
 CPU_PRIORITY_SPECTRUM = 0
 CPU_PRIORITY_SKY_PATCH = 10
 DEFAULT_CPU_STARVATION_THRESHOLD_S = 2.0
@@ -137,6 +141,13 @@ class _AgingPrioritySemaphore:
             self._in_use = max(0, self._in_use - 1)
             return
 
+        # Pure priority ordering could starve lower-priority sky-patch jobs indefinitely
+        # if higher-priority spectrum requests keep arriving while the CPU pool is full.
+        # To prevent starvation, any waiter queued >= `starvation_threshold_s` is promoted
+        # to tier 0 (ignoring its original priority) and dispatched oldest-first.
+        # Because elapsed wait time (`now - waiter.enqueued_at`) changes continuously, a
+        # static FIFO or fixed priority heap would go stale; scanning `_waiters` whenever
+        # a slot opens up recomputes each job's starvation state against `now`.
         now = time.monotonic()
         best_idx = 0
         # Sort key: (starvation_tier [0=starved, 1=normal], effective_priority, enqueued_at, seq)
@@ -208,10 +219,10 @@ class ColdMissRateLimiter:
 
 
 def compute_max_concurrent_coadds(cpu_cores: int | None = None) -> int:
-    """Compute dynamic max concurrent archival co-add workers (~2/3 of available CPU cores).
+    """Compute dynamic max concurrent archival co-add workers from available CPU cores.
 
-    Reserves ``max(1, total // 3)`` cores for ``asyncio`` + ``_io_executor`` so
-    I/O always retains at least 1 core while giving ~2/3 of cores to CPU coadds.
+    Reserves ``1`` core when ``total < 6`` and ``2`` cores when ``total >= 6``
+    for ``asyncio`` + ``_io_executor``, allocating all remaining cores to CPU coadds.
 
     Args:
         cpu_cores: Optional explicit core count. Defaults to affinity-visible cores
@@ -229,7 +240,7 @@ def compute_max_concurrent_coadds(cpu_cores: int | None = None) -> int:
         else:
             cpu_cores = os.cpu_count() or 2
     total = max(1, int(cpu_cores))
-    reserved_for_io = max(1, total // 3)
+    reserved_for_io = 1 if total < 6 else 2
     return max(1, total - reserved_for_io)
 
 

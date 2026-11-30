@@ -32,6 +32,7 @@ export interface CachedSkyPatchBundle {
   spectrum?: SpectrumPayload | null;
   storedAt: number;
   lastAccessed: number;
+  expiresAt?: number;
 }
 
 /** A loaded sky patch bundle before it receives cache bookkeeping fields. */
@@ -39,7 +40,7 @@ export type SkyPatchBundleInput = Omit<
   CachedSkyPatchBundle,
   'cacheKey' | 'storedAt' | 'lastAccessed'
 > &
-  Partial<Pick<CachedSkyPatchBundle, 'storedAt' | 'lastAccessed'>>;
+  Partial<Pick<CachedSkyPatchBundle, 'storedAt' | 'lastAccessed' | 'expiresAt'>>;
 
 /** Diagnostic statistics snapshot returned by {@link ClientPatchCache.getStats}. */
 export interface ClientPatchCacheStats {
@@ -57,6 +58,7 @@ export interface ClientPatchCacheStats {
 export interface LruTimestampedEntry {
   storedAt: number;
   lastAccessed: number;
+  expiresAt?: number;
 }
 
 interface CatalogCacheEntry extends LruTimestampedEntry {
@@ -94,13 +96,44 @@ export function livePatchCacheKey(gridKey: string, dtype: BinaryDtype): string {
 
 /** Default 7-day client cache TTL matching backend IRSA weekly releases. */
 export const DEFAULT_CLIENT_PATCH_TTL_MS = 7 * 24 * 3600 * 1000;
+/** Minimum interval (5 minutes) between persisted `lastAccessed` metadata writes per key. */
+export const DEFAULT_LAST_ACCESS_UPDATE_INTERVAL_MS = 5 * 60 * 1000;
+
+/**
+ * Parse passive backend TTL expiry from `X-Patch-TTL-Seconds` (or `Cache-Control: max-age`)
+ * into a client-side `expiresAt` epoch-ms timestamp without extra network calls.
+ *
+ * @param headers - Fetch `Headers` (or header-like reader) from a `/sky-patch` or `/catalogs` response.
+ * @param nowMs - Current wall-clock timestamp in milliseconds.
+ * @returns Absolute `expiresAt` timestamp in milliseconds, or `undefined` when absent.
+ */
+export function parseBackendExpiryTimestamp(
+  headers: Pick<Headers, 'get'> | null | undefined,
+  nowMs: number = Date.now(),
+): number | undefined {
+  if (!headers || typeof headers.get !== 'function') {
+    return undefined;
+  }
+  const rawPatchTtl = headers.get('X-Patch-TTL-Seconds');
+  if (rawPatchTtl !== null && rawPatchTtl.trim() !== '') {
+    const secs = Number(rawPatchTtl.trim());
+    if (Number.isFinite(secs) && secs >= 0) {
+      return nowMs + Math.round(secs * 1000);
+    }
+  }
+  return undefined;
+}
 
 /** IndexedDB database name for persisted sky patch and catalog caches. */
 export const PATCH_CACHE_DB_NAME = 'star_hunters_patch_cache_v1';
+/** IndexedDB schema version (v2 adds lightweight `access_metadata` store). */
+export const PATCH_CACHE_DB_VERSION = 2;
 /** IndexedDB object store name for decoded sky patch bundles. */
 export const PATCH_CACHE_STORE_PATCHES = 'sky_patches';
 /** IndexedDB object store name for Stage A catalog overlay responses. */
 export const PATCH_CACHE_STORE_CATALOGS = 'catalogs';
+/** IndexedDB lightweight metadata store persisting `{ lastAccessed }` without rewriting binary blobs. */
+export const PATCH_CACHE_STORE_METADATA = 'access_metadata';
 /** Default per-store LRU capacity in entries. */
 export const DEFAULT_MAX_MEMORY_PATCHES = 16;
 
@@ -112,11 +145,14 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
   private memory = new Map<string, T>();
   /** Session-local LRU stamps, used to prune IndexedDB even before access writes flush. */
   private accessOrder = new Map<string, number>();
+  /** Last wall-clock time (ms) a key's `lastAccessed` stamp was flushed to `access_metadata`. */
+  private lastPersistedTouchMs = new Map<string, number>();
   private hits = 0;
   private misses = 0;
   private readonly storeName: string;
   private readonly maxEntries: number;
   private readonly ttlMs: number | null;
+  private readonly lastAccessUpdateIntervalMs: number;
   private readonly nextAccessStamp: () => number;
   private readonly openDb: () => Promise<IDBDatabase | null>;
 
@@ -129,12 +165,17 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
     storeName: string;
     maxEntries: number;
     ttlMs?: number | null;
+    lastAccessUpdateIntervalMs?: number;
     nextAccessStamp: () => number;
     openDb: () => Promise<IDBDatabase | null>;
   }) {
     this.storeName = options.storeName;
     this.maxEntries = options.maxEntries;
     this.ttlMs = options.ttlMs ?? null;
+    this.lastAccessUpdateIntervalMs = Math.max(
+      0,
+      options.lastAccessUpdateIntervalMs ?? DEFAULT_LAST_ACCESS_UPDATE_INTERVAL_MS,
+    );
     this.nextAccessStamp = options.nextAccessStamp;
     this.openDb = options.openDb;
   }
@@ -161,6 +202,10 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
    * @returns Cached entry if present, otherwise `null`.
    */
   private isExpired(entry: T): boolean {
+    const now = Date.now();
+    if (typeof entry.expiresAt === 'number' && Number.isFinite(entry.expiresAt)) {
+      return now > entry.expiresAt;
+    }
     if (
       this.ttlMs === null ||
       this.ttlMs <= 0 ||
@@ -169,7 +214,11 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
     ) {
       return false;
     }
-    return Date.now() - entry.storedAt > this.ttlMs;
+    return now - entry.storedAt > this.ttlMs;
+  }
+
+  private metaKey(key: string): string {
+    return `${this.storeName}:${key}`;
   }
 
   public async get(key: string): Promise<T | null> {
@@ -181,10 +230,8 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
         return null;
       }
       this.hits += 1;
-      // Hot path: touch memory only. Re-serializing a multi-megabyte bundle to
-      // IndexedDB on every read would defeat the <5 ms requirement; the
-      // session access order is enough to rank persistent LRU pruning.
-      this.touchMemory(key, inMem);
+      const stamp = this.touchMemory(key, inMem);
+      this.maybePersistAccessMetadata(key, stamp);
       return inMem;
     }
 
@@ -200,6 +247,7 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
       fromIdb.lastAccessed = stamp;
       this.accessOrder.set(key, stamp);
       this.putMemory(key, fromIdb);
+      this.maybePersistAccessMetadata(key, stamp);
       return fromIdb;
     }
 
@@ -219,8 +267,14 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
       this.misses += 1;
       return null;
     }
+    if (this.isExpired(inMem)) {
+      void this.delete(key);
+      this.misses += 1;
+      return null;
+    }
     this.hits += 1;
-    this.touchMemory(key, inMem);
+    const stamp = this.touchMemory(key, inMem);
+    this.maybePersistAccessMetadata(key, stamp);
     return inMem;
   }
 
@@ -231,8 +285,21 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
    * @returns `true` if present in either tier.
    */
   public async has(key: string): Promise<boolean> {
-    if (this.memory.has(key)) return true;
-    return (await this.readFromIndexedDb(key)) !== null;
+    const inMem = this.memory.get(key);
+    if (inMem) {
+      if (this.isExpired(inMem)) {
+        await this.delete(key);
+        return false;
+      }
+      return true;
+    }
+    const fromIdb = await this.readFromIndexedDb(key);
+    if (!fromIdb) return false;
+    if (this.isExpired(fromIdb)) {
+      await this.delete(key);
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -243,14 +310,16 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
    */
   public async put(key: string, value: T): Promise<void> {
     const stamp = this.nextAccessStamp();
+    const now = Date.now();
     const entry: T = {
       ...value,
-      storedAt: value.storedAt || Date.now(),
+      storedAt: value.storedAt || now,
       lastAccessed: stamp,
     };
     this.accessOrder.set(key, stamp);
+    this.lastPersistedTouchMs.set(key, now);
     this.putMemory(key, entry);
-    await this.writeToIndexedDb(key, entry);
+    await this.writeToIndexedDb(key, entry, stamp);
     await this.pruneIndexedDb();
   }
 
@@ -262,6 +331,7 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
   public async delete(key: string): Promise<void> {
     this.memory.delete(key);
     this.accessOrder.delete(key);
+    this.lastPersistedTouchMs.delete(key);
     await this.deleteFromIndexedDb(key);
   }
 
@@ -269,15 +339,49 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
   public clearMemory(): void {
     this.memory.clear();
     this.accessOrder.clear();
+    this.lastPersistedTouchMs.clear();
   }
 
   private touchMemory(key: string, entry: T): number {
     const stamp = this.nextAccessStamp();
     entry.lastAccessed = stamp;
+    // JS Map.set() updates values in place without moving existing keys to the end of
+    // iteration order; delete + set promotes `key` to most-recently-used in O(1).
     this.memory.delete(key);
     this.memory.set(key, entry);
     this.accessOrder.set(key, stamp);
     return stamp;
+  }
+
+  /**
+   * Throttled fire-and-forget update to the tiny `access_metadata` IndexedDB store.
+   * Avoids re-cloning multi-megabyte `Float32Array` bundles while preserving LRU order
+   * across page reloads.
+   */
+  private maybePersistAccessMetadata(key: string, stamp: number): void {
+    const now = Date.now();
+    const prev = this.lastPersistedTouchMs.get(key);
+    if (prev !== undefined && now - prev < this.lastAccessUpdateIntervalMs) {
+      return;
+    }
+    this.lastPersistedTouchMs.set(key, now);
+    void this.writeAccessMetadataOnly(key, stamp);
+  }
+
+  private async writeAccessMetadataOnly(key: string, stamp: number): Promise<void> {
+    const db = await this.openDb();
+    if (!db || !db.objectStoreNames.contains(PATCH_CACHE_STORE_METADATA)) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(PATCH_CACHE_STORE_METADATA, 'readwrite');
+        tx.objectStore(PATCH_CACHE_STORE_METADATA).put({ lastAccessed: stamp }, this.metaKey(key));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
   }
 
   private putMemory(key: string, entry: T): void {
@@ -288,19 +392,42 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
       if (oldestKey === undefined) break;
       this.memory.delete(oldestKey);
       this.accessOrder.delete(oldestKey);
+      this.lastPersistedTouchMs.delete(oldestKey);
     }
   }
 
   private async readFromIndexedDb(key: string): Promise<T | null> {
     const db = await this.openDb();
     if (!db) return null;
+    const hasMeta = db.objectStoreNames.contains(PATCH_CACHE_STORE_METADATA);
     return new Promise((resolve) => {
       try {
-        const tx = db.transaction(this.storeName, 'readonly');
+        const storeNames = hasMeta ? [this.storeName, PATCH_CACHE_STORE_METADATA] : this.storeName;
+        const tx = db.transaction(storeNames, 'readonly');
         const store = tx.objectStore(this.storeName);
         const req = store.get(key);
-        req.onsuccess = () => resolve((req.result as T) ?? null);
+        let entry: T | null = null;
+        let metaStamp: number | undefined;
+        req.onsuccess = () => {
+          entry = (req.result as T) ?? null;
+        };
+        if (hasMeta) {
+          const metaReq = tx.objectStore(PATCH_CACHE_STORE_METADATA).get(this.metaKey(key));
+          metaReq.onsuccess = () => {
+            const meta = metaReq.result as { lastAccessed?: number } | undefined;
+            if (typeof meta?.lastAccessed === 'number') {
+              metaStamp = meta.lastAccessed;
+            }
+          };
+        }
+        tx.oncomplete = () => {
+          if (entry && metaStamp !== undefined && metaStamp > (entry.lastAccessed ?? 0)) {
+            entry.lastAccessed = metaStamp;
+          }
+          resolve(entry);
+        };
         req.onerror = () => resolve(null);
+        tx.onerror = () => resolve(null);
         tx.onabort = () => resolve(null);
       } catch {
         resolve(null);
@@ -308,13 +435,21 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
     });
   }
 
-  private async writeToIndexedDb(key: string, value: T): Promise<void> {
+  private async writeToIndexedDb(key: string, value: T, stamp: number): Promise<void> {
     const db = await this.openDb();
     if (!db) return;
+    const hasMeta = db.objectStoreNames.contains(PATCH_CACHE_STORE_METADATA);
     return new Promise((resolve) => {
       try {
-        const tx = db.transaction(this.storeName, 'readwrite');
+        const storeNames = hasMeta ? [this.storeName, PATCH_CACHE_STORE_METADATA] : this.storeName;
+        const tx = db.transaction(storeNames, 'readwrite');
         tx.objectStore(this.storeName).put(value, key);
+        if (hasMeta) {
+          tx.objectStore(PATCH_CACHE_STORE_METADATA).put(
+            { lastAccessed: stamp },
+            this.metaKey(key),
+          );
+        }
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
         tx.onabort = () => resolve();
@@ -327,10 +462,15 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
   private async deleteFromIndexedDb(key: string): Promise<void> {
     const db = await this.openDb();
     if (!db) return;
+    const hasMeta = db.objectStoreNames.contains(PATCH_CACHE_STORE_METADATA);
     return new Promise((resolve) => {
       try {
-        const tx = db.transaction(this.storeName, 'readwrite');
+        const storeNames = hasMeta ? [this.storeName, PATCH_CACHE_STORE_METADATA] : this.storeName;
+        const tx = db.transaction(storeNames, 'readwrite');
         tx.objectStore(this.storeName).delete(key);
+        if (hasMeta) {
+          tx.objectStore(PATCH_CACHE_STORE_METADATA).delete(this.metaKey(key));
+        }
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
         tx.onabort = () => resolve();
@@ -342,41 +482,80 @@ export class TieredLruStore<T extends LruTimestampedEntry> {
 
   /**
    * Bound the persistent store to `maxEntries`, deleting the least-recently-used
-   * rows first. Session access stamps take precedence over persisted timestamps
-   * so an access performed earlier in this page session is never mis-ranked just
-   * because its IndexedDB write has not flushed yet.
+   * rows first. Ranks entries using the maximum of session `accessOrder`,
+   * persisted `access_metadata` stamps, and the initial `lastAccessed` stamp.
    */
   private async pruneIndexedDb(): Promise<void> {
     const db = await this.openDb();
     if (!db) return;
+    const hasMeta = db.objectStoreNames.contains(PATCH_CACHE_STORE_METADATA);
 
     await new Promise<void>((resolve) => {
       try {
-        const tx = db.transaction(this.storeName, 'readwrite');
+        const storeNames = hasMeta ? [this.storeName, PATCH_CACHE_STORE_METADATA] : this.storeName;
+        const tx = db.transaction(storeNames, 'readwrite');
         const store = tx.objectStore(this.storeName);
-        const rows: Array<{ key: IDBValidKey; stamp: number }> = [];
-        const cursorReq = store.openCursor();
+        const metaStore = hasMeta ? tx.objectStore(PATCH_CACHE_STORE_METADATA) : null;
+        const persistedMeta = new Map<string, number>();
+        const rows: Array<{ key: IDBValidKey; keyStr: string; fallbackStamp: number }> = [];
 
-        cursorReq.onsuccess = () => {
-          const cursor = cursorReq.result;
-          if (!cursor) {
-            if (rows.length > this.maxEntries) {
-              rows.sort((a, b) => a.stamp - b.stamp);
-              const excess = rows.length - this.maxEntries;
-              for (let i = 0; i < excess; i += 1) {
-                store.delete(rows[i].key);
-                this.accessOrder.delete(String(rows[i].key));
+        const scanMainStore = () => {
+          const cursorReq = store.openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (!cursor) {
+              if (rows.length > this.maxEntries) {
+                const ranked = rows.map((r) => ({
+                  key: r.key,
+                  keyStr: r.keyStr,
+                  stamp: Math.max(
+                    this.accessOrder.get(r.keyStr) ?? 0,
+                    persistedMeta.get(r.keyStr) ?? 0,
+                    r.fallbackStamp,
+                  ),
+                }));
+                ranked.sort((a, b) => a.stamp - b.stamp);
+                const excess = ranked.length - this.maxEntries;
+                for (let i = 0; i < excess; i += 1) {
+                  store.delete(ranked[i].key);
+                  metaStore?.delete(this.metaKey(ranked[i].keyStr));
+                  this.accessOrder.delete(ranked[i].keyStr);
+                  this.lastPersistedTouchMs.delete(ranked[i].keyStr);
+                }
+              }
+              return;
+            }
+
+            const keyStr = String(cursor.key);
+            const value = cursor.value as Partial<LruTimestampedEntry> | null;
+            const fallbackStamp = value?.lastAccessed ?? value?.storedAt ?? 0;
+            rows.push({ key: cursor.key, keyStr, fallbackStamp });
+            cursor.continue();
+          };
+        };
+
+        if (metaStore) {
+          const prefix = `${this.storeName}:`;
+          const metaCursorReq = metaStore.openCursor();
+          metaCursorReq.onsuccess = () => {
+            const mCursor = metaCursorReq.result;
+            if (!mCursor) {
+              scanMainStore();
+              return;
+            }
+            const mKey = String(mCursor.key);
+            if (mKey.startsWith(prefix)) {
+              const val = mCursor.value as { lastAccessed?: number } | null;
+              if (typeof val?.lastAccessed === 'number') {
+                persistedMeta.set(mKey.slice(prefix.length), val.lastAccessed);
               }
             }
-            return;
-          }
+            mCursor.continue();
+          };
+        } else {
+          scanMainStore();
+        }
 
-          const keyStr = String(cursor.key);
-          const value = cursor.value as Partial<LruTimestampedEntry> | null;
-          const stamp = this.accessOrder.get(keyStr) ?? value?.lastAccessed ?? value?.storedAt ?? 0;
-          rows.push({ key: cursor.key, stamp });
-          cursor.continue();
-        };
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
         tx.onabort = () => resolve();
@@ -408,6 +587,7 @@ export class ClientPatchCache {
   constructor(
     maxEntries: number = DEFAULT_MAX_MEMORY_PATCHES,
     ttlMs: number = DEFAULT_CLIENT_PATCH_TTL_MS,
+    lastAccessUpdateIntervalMs: number = DEFAULT_LAST_ACCESS_UPDATE_INTERVAL_MS,
   ) {
     this.maxEntries = Number.isFinite(maxEntries)
       ? Math.max(0, Math.floor(maxEntries))
@@ -420,6 +600,7 @@ export class ClientPatchCache {
       storeName: PATCH_CACHE_STORE_PATCHES,
       maxEntries: this.maxEntries,
       ttlMs,
+      lastAccessUpdateIntervalMs,
       nextAccessStamp,
       openDb,
     });
@@ -427,6 +608,7 @@ export class ClientPatchCache {
       storeName: PATCH_CACHE_STORE_CATALOGS,
       maxEntries: this.maxEntries,
       ttlMs,
+      lastAccessUpdateIntervalMs,
       nextAccessStamp,
       openDb,
     });
@@ -543,13 +725,19 @@ export class ClientPatchCache {
    *
    * @param gridKey - Canonical quantized grid key.
    * @param catalogs - Stage A catalog response payload.
+   * @param expiresAt - Optional passive expiry timestamp (ms) synced from backend headers.
    */
-  public putCatalogs(gridKey: string, catalogs: CatalogsResponse): Promise<void> {
+  public putCatalogs(
+    gridKey: string,
+    catalogs: CatalogsResponse,
+    expiresAt?: number,
+  ): Promise<void> {
     const now = Date.now();
     return this.catalogStore.put(gridKey, {
       value: catalogs,
       storedAt: now,
       lastAccessed: now,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
     });
   }
 
@@ -597,14 +785,18 @@ export class ClientPatchCache {
     this.clearMemory();
     const db = await this.openDb();
     if (!db) return;
+    const hasMeta = db.objectStoreNames.contains(PATCH_CACHE_STORE_METADATA);
     await new Promise<void>((resolve) => {
       try {
-        const tx = db.transaction(
-          [PATCH_CACHE_STORE_PATCHES, PATCH_CACHE_STORE_CATALOGS],
-          'readwrite',
-        );
+        const stores = hasMeta
+          ? [PATCH_CACHE_STORE_PATCHES, PATCH_CACHE_STORE_CATALOGS, PATCH_CACHE_STORE_METADATA]
+          : [PATCH_CACHE_STORE_PATCHES, PATCH_CACHE_STORE_CATALOGS];
+        const tx = db.transaction(stores, 'readwrite');
         tx.objectStore(PATCH_CACHE_STORE_PATCHES).clear();
         tx.objectStore(PATCH_CACHE_STORE_CATALOGS).clear();
+        if (hasMeta) {
+          tx.objectStore(PATCH_CACHE_STORE_METADATA).clear();
+        }
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
         tx.onabort = () => resolve();
@@ -693,7 +885,7 @@ export class ClientPatchCache {
     }
     this.dbPromise = new Promise((resolve) => {
       try {
-        const req = globalThis.indexedDB.open(PATCH_CACHE_DB_NAME, 1);
+        const req = globalThis.indexedDB.open(PATCH_CACHE_DB_NAME, PATCH_CACHE_DB_VERSION);
         req.onupgradeneeded = () => {
           const db = req.result;
           if (!db.objectStoreNames.contains(PATCH_CACHE_STORE_PATCHES)) {
@@ -701,6 +893,9 @@ export class ClientPatchCache {
           }
           if (!db.objectStoreNames.contains(PATCH_CACHE_STORE_CATALOGS)) {
             db.createObjectStore(PATCH_CACHE_STORE_CATALOGS);
+          }
+          if (!db.objectStoreNames.contains(PATCH_CACHE_STORE_METADATA)) {
+            db.createObjectStore(PATCH_CACHE_STORE_METADATA);
           }
         };
         req.onsuccess = () => resolve(req.result);

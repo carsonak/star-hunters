@@ -167,7 +167,7 @@ def create_app(service: StarHuntersBackendService | None = None) -> FastAPI:
         allow_credentials=False,
         allow_methods=["GET", "HEAD", "OPTIONS"],
         allow_headers=["Accept", "Content-Type", "Authorization", "X-Cache-Delta"],
-        expose_headers=["X-Binary-Dtype"],
+        expose_headers=["X-Binary-Dtype", "X-Patch-TTL-Seconds"],
     )
 
     @fastapi_app.get("/health")
@@ -215,12 +215,21 @@ def create_app(service: StarHuntersBackendService | None = None) -> FastAPI:
         """Return multi-catalog overlays (SIMBAD, Gaia DR3, Solar System) for a sky patch."""
         active_service.cache.record_client_cache_delta(request.headers.get("x-cache-delta"))
         response.headers["Cache-Control"] = "public, max-age=3600"
-        return await active_service.get_catalogs_async(
+        payload = await active_service.get_catalogs_async(
             ra=ra,
             dec=dec,
             fov=fov,
             live_catalogs=live_catalogs,
         )
+        grid_key = str(payload.get("query", {}).get("grid_key", ""))
+        remaining_ttl = (
+            active_service.cache.peek_remaining_patch_ttl_seconds(grid_key) if grid_key else None
+        )
+        if remaining_ttl is None:
+            remaining_ttl = max(0, int(active_service.cache.patch_ttl_seconds))
+        response.headers["X-Patch-TTL-Seconds"] = str(remaining_ttl)
+        response.headers["Cache-Control"] = f"public, max-age={min(3600, remaining_ttl)}"
+        return payload
 
     @fastapi_app.get("/api/v1/catalogs/search")
     @fastapi_app.get("/api/catalogs/search")
@@ -297,7 +306,7 @@ def create_app(service: StarHuntersBackendService | None = None) -> FastAPI:
         active_service.cache.record_client_cache_delta(request.headers.get("x-cache-delta"))
         response.headers["Cache-Control"] = "public, max-age=3600"
         try:
-            return await active_service.get_sky_patch_async(
+            manifest = await active_service.get_sky_patch_async(
                 ra=ra,
                 dec=dec,
                 fov=fov,
@@ -317,6 +326,22 @@ def create_app(service: StarHuntersBackendService | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=503, detail=f"Sky patch assembly unavailable: {exc}"
             ) from exc
+        grid_key = str(manifest.get("query", {}).get("grid_key", ""))
+        remaining_ttl = (
+            active_service.cache.peek_remaining_patch_ttl_seconds(grid_key) if grid_key else None
+        )
+        if remaining_ttl is None and grid_key:
+            loop = asyncio.get_running_loop()
+            remaining_ttl = await loop.run_in_executor(
+                active_service._io_executor,
+                active_service.cache.get_remaining_patch_ttl_seconds,
+                grid_key,
+            )
+        if remaining_ttl is None:
+            remaining_ttl = max(0, int(active_service.cache.patch_ttl_seconds))
+        response.headers["X-Patch-TTL-Seconds"] = str(remaining_ttl)
+        response.headers["Cache-Control"] = f"public, max-age={min(3600, remaining_ttl)}"
+        return manifest
 
     @fastapi_app.get("/api/v1/frames/{grid_key}/{filename}")
     @fastapi_app.get("/api/frames/{grid_key}/{filename}")

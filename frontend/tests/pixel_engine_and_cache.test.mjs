@@ -663,6 +663,23 @@ test('Phase 1 TieredLruStore persists to IndexedDB, restores after clearMemory, 
 
     await cache.clearAll();
     assert.equal(await cache.hasPatch('k1'), false);
+
+    // Cross-reload LRU persistence via throttled `access_metadata` store (interval = 0ms)
+    const session1 = new ClientPatchCache(2, undefined, 0);
+    await session1.putPatch(mkBundle('reload_a'));
+    await session1.putPatch(mkBundle('reload_b'));
+    // Touch reload_a in session1 so its metadata stamp exceeds reload_b without rewriting sky_patches
+    assert.ok(await session1.getPatch('reload_a'));
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Simulate a fresh browser tab reload (new ClientPatchCache instance sharing IndexedDB)
+    const session2 = new ClientPatchCache(2, undefined, 0);
+    await session2.putPatch(mkBundle('reload_c'));
+    // reload_b (not reload_a) must be pruned because reload_a's touch was persisted in access_metadata
+    assert.equal(await session2.hasPatch('reload_b'), false);
+    assert.equal(await session2.hasPatch('reload_a'), true);
+    assert.equal(await session2.hasPatch('reload_c'), true);
+    await session2.clearAll();
   } finally {
     if (origDesc) {
       Object.defineProperty(globalThis, 'indexedDB', origDesc);

@@ -14,7 +14,11 @@ import {
 } from '../utils/networkQuality.ts';
 import { observatoryLogger } from '../utils/observatoryLogger.ts';
 import { computeGridKey } from '../utils/wcsViewport.ts';
-import { livePatchCacheKey, type ClientPatchCache } from './clientPatchCache.ts';
+import {
+  livePatchCacheKey,
+  parseBackendExpiryTimestamp,
+  type ClientPatchCache,
+} from './clientPatchCache.ts';
 
 /** Progressive two-stage loading state emitted during preset and live sky patch loads. */
 export type ProgressiveLoadingStage =
@@ -85,6 +89,7 @@ interface FetchPatchBundleOptions {
   cacheKey: string;
   liveGridKey?: string;
   manifest: SkyPatchManifest;
+  expiresAt?: number;
   fetchImpl: FetchLike;
   signal?: AbortSignal;
   targetDtype: BinaryDtype;
@@ -363,6 +368,7 @@ async function fetchAndCachePatchBundle(options: FetchPatchBundleOptions): Promi
     cacheKey,
     liveGridKey,
     manifest,
+    expiresAt,
     fetchImpl,
     signal,
     targetDtype,
@@ -424,6 +430,7 @@ async function fetchAndCachePatchBundle(options: FetchPatchBundleOptions): Promi
     spectrum: loadedSpectrum,
     storedAt: now,
     lastAccessed: now,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
   });
   if (signal?.aborted) return { aborted: true };
 
@@ -567,9 +574,10 @@ export async function loadLiveCoordinatesFlow(
   )
     .then(async (res) => {
       if (signal?.aborted || !res.ok) return null;
+      const catExpiresAt = parseBackendExpiryTimestamp(res.headers);
       const catData = (await res.json()) as CatalogsResponse;
       if (signal?.aborted) return null;
-      await cache.putCatalogs(gridKey, catData);
+      await cache.putCatalogs(gridKey, catData, catExpiresAt);
       if (signal?.aborted) return null;
       onCatalogsReady?.(catData);
       return catData;
@@ -590,6 +598,7 @@ export async function loadLiveCoordinatesFlow(
   if (!patchRes.ok) {
     throw new Error(await readErrorDetail(patchRes, 'Failed to load sky patch'));
   }
+  const patchExpiresAt = parseBackendExpiryTimestamp(patchRes.headers);
   const loadedManifest = (await patchRes.json()) as SkyPatchManifest;
   if (signal?.aborted) return { aborted: true };
 
@@ -601,6 +610,7 @@ export async function loadLiveCoordinatesFlow(
     cacheKey: livePatchCacheKey(gridKey, targetDtype),
     liveGridKey: gridKey,
     manifest: loadedManifest,
+    expiresAt: patchExpiresAt,
     fetchImpl,
     signal,
     targetDtype,

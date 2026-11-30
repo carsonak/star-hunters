@@ -16,8 +16,9 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NewType
 
 from app.models.contracts import BINARY_DETECTOR_FLOAT32_BYTES
 from app.utils.astronomy import (
@@ -39,15 +40,23 @@ LAST_ACCESS_UPDATE_INTERVAL_SECONDS = 300.0  # 5 minutes
 SCHEMA_VERSION = 2
 _MIGRATIONS_DIR = Path(__file__).with_name("migrations")
 
-TELEMETRY_METRICS = (
-    "client_local_patch_hits",
-    "client_local_catalog_hits",
-    "common_multi_user_hits",
-    "same_user_backend_repeats",
-    "unique_cold_misses",
-    "float32_frame_serves",
-    "float16_frame_serves",
-)
+
+class TelemetryMetric(StrEnum):
+    """Canonical SQLite telemetry counter names."""
+
+    CLIENT_LOCAL_PATCH_HITS = "client_local_patch_hits"
+    CLIENT_LOCAL_CATALOG_HITS = "client_local_catalog_hits"
+    COMMON_MULTI_USER_HITS = "common_multi_user_hits"
+    SAME_USER_BACKEND_REPEATS = "same_user_backend_repeats"
+    UNIQUE_COLD_MISSES = "unique_cold_misses"
+    FLOAT32_FRAME_SERVES = "float32_frame_serves"
+    FLOAT16_FRAME_SERVES = "float16_frame_serves"
+
+
+TELEMETRY_METRICS: tuple[TelemetryMetric, ...] = tuple(TelemetryMetric)
+
+#: Nominal 4-byte anonymous daily HMAC visitor token (zero runtime overhead over ``bytes``).
+VisitorToken = NewType("VisitorToken", bytes)
 
 
 def _resolve_max_cache_bytes(max_cache_bytes: int | None) -> int:
@@ -102,14 +111,14 @@ def _resolve_popularity_half_life_seconds(half_life_seconds: float | None) -> fl
         return float(DEFAULT_POPULARITY_HALF_LIFE_SECONDS)
 
 
-def _visitor_in_ring(ring: bytes, token: bytes) -> bool:
+def _visitor_in_ring(ring: bytes, token: VisitorToken) -> bool:
     """Return True if 4-byte ``token`` is present at any 4-byte aligned slot in ``ring``."""
     if len(token) != 4 or not ring:
         return False
     return any(ring[i : i + 4] == token for i in range(0, len(ring) - (len(ring) % 4), 4))
 
 
-def _append_visitor_ring(ring: bytes, token: bytes) -> bytes:
+def _append_visitor_ring(ring: bytes, token: VisitorToken) -> bytes:
     """Append 4-byte ``token`` to ``ring``, keeping at most ``MAX_RECENT_VISITOR_HASHES`` slots."""
     if len(token) != 4:
         return ring
@@ -322,7 +331,7 @@ class SpatialSqliteCache:
         self._hmac_day = int(time.time() // 86400)
         self._hmac_secret = os.urandom(32)
         self._telemetry_lock = threading.Lock()
-        self._telemetry_deltas: dict[str, int] = {m: 0 for m in TELEMETRY_METRICS}
+        self._telemetry_deltas: dict[TelemetryMetric, int] = {m: 0 for m in TelemetryMetric}
         self._local = threading.local()
         self._pool_lock = threading.Lock()
         self._connections: list[sqlite3.Connection] = []
@@ -428,11 +437,18 @@ class SpatialSqliteCache:
 
     def compute_visitor_token(
         self, client_ip: str | None, user_agent: str | None = None
-    ) -> bytes | None:
+    ) -> VisitorToken | None:
         """Compute an anonymous 4-byte daily HMAC visitor token purely in RAM.
 
         Rotates the 32-byte random secret every UTC day without touching disk or
         setting browser cookies/localStorage IDs.
+
+        Args:
+            client_ip: Originating client IPv4/IPv6 string, if available.
+            user_agent: Browser ``User-Agent`` header string, if available.
+
+        Returns:
+            4-byte anonymous HMAC digest, or ``None`` when both inputs are empty.
         """
         ip_norm = (client_ip or "").strip()
         ua_norm = (user_agent or "").strip()
@@ -445,16 +461,24 @@ class SpatialSqliteCache:
                 self._hmac_secret = os.urandom(32)
             secret = self._hmac_secret
         msg = f"{ip_norm or 'unknown'}|{ua_norm}".encode("utf-8", errors="replace")
-        return hmac.new(secret, msg, hashlib.sha256).digest()[:4]
+        return VisitorToken(hmac.new(secret, msg, hashlib.sha256).digest()[:4])
 
-    def _incr_telemetry(self, metric: str, amount: int = 1) -> None:
-        if amount <= 0 or metric not in self._telemetry_deltas:
+    def _incr_telemetry(self, metric: TelemetryMetric, amount: int = 1) -> None:
+        if amount <= 0:
+            return
+        try:
+            canonical = TelemetryMetric(metric)
+        except ValueError:
             return
         with self._telemetry_lock:
-            self._telemetry_deltas[metric] += int(amount)
+            self._telemetry_deltas[canonical] += int(amount)
 
     def record_client_cache_delta(self, header_value: str | None) -> None:
-        """Parse ``X-Cache-Delta: p=<int>,c=<int>`` into aggregate telemetry deltas."""
+        """Parse ``X-Cache-Delta: p=<int>,c=<int>`` into aggregate telemetry deltas.
+
+        Args:
+            header_value: Raw ``X-Cache-Delta`` HTTP request header string.
+        """
         if not header_value:
             return
         for part in header_value.split(","):
@@ -466,24 +490,28 @@ class SpatialSqliteCache:
             except ValueError:
                 continue
             if key.strip() == "p" and count > 0:
-                self._incr_telemetry("client_local_patch_hits", count)
+                self._incr_telemetry(TelemetryMetric.CLIENT_LOCAL_PATCH_HITS, count)
             elif key.strip() == "c" and count > 0:
-                self._incr_telemetry("client_local_catalog_hits", count)
+                self._incr_telemetry(TelemetryMetric.CLIENT_LOCAL_CATALOG_HITS, count)
 
     def record_frame_serve(self, dtype_header: str) -> None:
-        """Record whether a served detector frame used ``float32`` or ``float16``."""
+        """Record whether a served detector frame used ``float32`` or ``float16``.
+
+        Args:
+            dtype_header: Value of ``X-Binary-Dtype`` served on the response.
+        """
         if dtype_header == "float32":
-            self._incr_telemetry("float32_frame_serves", 1)
+            self._incr_telemetry(TelemetryMetric.FLOAT32_FRAME_SERVES, 1)
         elif dtype_header == "float16":
-            self._incr_telemetry("float16_frame_serves", 1)
+            self._incr_telemetry(TelemetryMetric.FLOAT16_FRAME_SERVES, 1)
 
     def _flush_telemetry_locked(self, conn: sqlite3.Connection) -> None:
         """Upsert accumulated in-memory telemetry deltas into SQLite on an active write."""
         with self._telemetry_lock:
-            pending = [(k, v) for k, v in self._telemetry_deltas.items() if v > 0]
+            pending = [(str(k), v) for k, v in self._telemetry_deltas.items() if v > 0]
             if not pending:
                 return
-            for k, _ in pending:
+            for k in self._telemetry_deltas:
                 self._telemetry_deltas[k] = 0
         conn.executemany(
             """
@@ -493,6 +521,49 @@ class SpatialSqliteCache:
             """,
             pending,
         )
+
+    def peek_remaining_patch_ttl_seconds(self, grid_key: str) -> int | None:
+        """Return remaining freshness TTL in seconds from RAM without SQLite I/O, or ``None``."""
+        if self.patch_ttl_seconds <= 0.0:
+            return 0
+        now = time.time()
+        for mem_prefix in ("manifest", "catalogs"):
+            cached_bytes = self._mem_cache.get(f"{mem_prefix}:{grid_key}")
+            if cached_bytes is not None:
+                try:
+                    wrapper = json.loads(cached_bytes)
+                    if isinstance(wrapper, dict) and "created_at" in wrapper:
+                        rem = self.patch_ttl_seconds - max(0.0, now - float(wrapper["created_at"]))
+                        return max(0, int(rem))
+                except ValueError:
+                    return None
+        return None
+
+    def get_remaining_patch_ttl_seconds(self, grid_key: str) -> int:
+        """Return remaining freshness TTL in whole seconds for ``grid_key``.
+
+        Checks ``_mem_cache`` first without SQLite I/O; falls back to SQLite
+        ``created_at`` or ``self.patch_ttl_seconds`` when newly populated.
+
+        Args:
+            grid_key: Quantized spatial grid identifier.
+
+        Returns:
+            Remaining TTL in non-negative whole seconds.
+        """
+        in_ram = self.peek_remaining_patch_ttl_seconds(grid_key)
+        if in_ram is not None:
+            return in_ram
+        now = time.time()
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT created_at FROM sky_patches WHERE grid_key = ?",
+                (grid_key,),
+            ).fetchone()
+            if row is not None:
+                rem = self.patch_ttl_seconds - max(0.0, now - float(row["created_at"]))
+                return max(0, int(rem))
+        return max(0, int(self.patch_ttl_seconds))
 
     def _is_entry_expired(self, created_at: float, now: float) -> bool:
         """Return True when a cached row has exceeded ``self.patch_ttl_seconds``."""
@@ -777,20 +848,26 @@ class SpatialSqliteCache:
         self._mem_cache.put(gz_key, blob)
         return blob, dtype_header
 
-    def record_patch_hit(self, grid_key: str, visitor_token: bytes | None = None) -> bool:
+    def record_patch_hit(self, grid_key: str, visitor_token: VisitorToken | None = None) -> bool:
         """Record a sky-patch cache hit, deduplicating repeat visitors and updating popularity.
 
-        Returns ``True`` when a new distinct visitor was recorded, or ``False`` for
-        same-visitor repeats (or when ``visitor_token`` is absent).
+        Args:
+            grid_key: Quantized spatial grid identifier.
+            visitor_token: Optional 4-byte daily HMAC visitor token from
+                :meth:`compute_visitor_token`.
+
+        Returns:
+            ``True`` when a new distinct visitor was recorded, or ``False`` for
+            same-visitor repeats (or when ``visitor_token`` is absent).
         """
         if not visitor_token or len(visitor_token) != 4:
-            self._incr_telemetry("same_user_backend_repeats", 1)
+            self._incr_telemetry(TelemetryMetric.SAME_USER_BACKEND_REPEATS, 1)
             return False
 
         with self._visitors_lock:
             cached_ring = self._mem_visitors.get(grid_key)
         if cached_ring is not None and _visitor_in_ring(cached_ring, visitor_token):
-            self._incr_telemetry("same_user_backend_repeats", 1)
+            self._incr_telemetry(TelemetryMetric.SAME_USER_BACKEND_REPEATS, 1)
             return False
 
         now = time.time()
@@ -811,7 +888,7 @@ class SpatialSqliteCache:
             if _visitor_in_ring(ring, visitor_token):
                 with self._visitors_lock:
                     self._mem_visitors[grid_key] = ring
-                self._incr_telemetry("same_user_backend_repeats", 1)
+                self._incr_telemetry(TelemetryMetric.SAME_USER_BACKEND_REPEATS, 1)
                 if now - float(row["last_accessed"]) >= self.last_access_update_interval:
                     conn.execute(
                         "UPDATE sky_patches SET last_accessed = ? WHERE grid_key = ?",
@@ -859,7 +936,7 @@ class SpatialSqliteCache:
                 """,
                 (new_distinct, new_score, now, new_rank, new_ring, now, grid_key),
             )
-            self._incr_telemetry("common_multi_user_hits", 1)
+            self._incr_telemetry(TelemetryMetric.COMMON_MULTI_USER_HITS, 1)
             self._flush_telemetry_locked(conn)
             with self._visitors_lock:
                 self._mem_visitors[grid_key] = new_ring
@@ -873,13 +950,24 @@ class SpatialSqliteCache:
         fov_arcmin: float,
         manifest: dict[str, Any],
         frames: dict[str, bytes],
-        visitor_token: bytes | None = None,
+        visitor_token: VisitorToken | None = None,
     ) -> None:
         """Persist a sky-patch manifest, catalog overlays, and ``float32``/``uint8`` frames.
 
         Stores only ``gzip_float32`` detector cubes (and ``gzip_uint8`` flag masks)
         to maximize SQLite capacity, populates ``_mem_cache`` immediately for follow-up
-        ``/frames`` requests, and initializes SLRU popularity metadata.
+        ``/frames`` requests, and preserves decayed SLRU popularity metadata across
+        TTL refreshes so shared multi-user patches are never demoted to the
+        probationary tier when revalidated.
+
+        Args:
+            grid_key: Quantized spatial grid identifier (e.g. ``"ra133.80_dec-7.25_fov5.0"``).
+            ra_center: Quantized Right Ascension center in degrees.
+            dec_center: Quantized Declination center in degrees.
+            fov_arcmin: Field of view in arcminutes.
+            manifest: Validated ``SkyPatchManifest`` dictionary including ``catalog_overlays``.
+            frames: Mapping of frame filenames (``*.bin``) to raw uncompressed bytes.
+            visitor_token: Optional 4-byte daily HMAC visitor token for deduplication.
         """
         now = time.time()
         slim_manifest = {key: value for key, value in manifest.items() if key != "catalog_overlays"}
@@ -911,11 +999,44 @@ class SpatialSqliteCache:
                 mem_frame_entries.append((f"frame_gz:{grid_key}:{fname}:float32", comp))
                 total_bytes += len(comp)
 
-        initial_visitors = visitor_token if (visitor_token and len(visitor_token) == 4) else b""
-        # Initial popularity_rank = ln(1.0) + lambda * (now - t0) = lambda * (now - t0)
-        initial_rank = self._decay_lambda * (now - POPULARITY_EPOCH_T0)
+        valid_token = visitor_token if (visitor_token and len(visitor_token) == 4) else None
 
         with self.connection() as conn:
+            prev_row = conn.execute(
+                """
+                SELECT distinct_visitors, popularity_score, last_popularity_ts,
+                       recent_visitors, last_accessed
+                FROM sky_patches
+                WHERE grid_key = ?
+                """,
+                (grid_key,),
+            ).fetchone()
+
+            if prev_row is not None:
+                prev_ring = bytes(prev_row["recent_visitors"] or b"")
+                prev_distinct = max(1, int(prev_row["distinct_visitors"] or 1))
+                last_pop_ts = float(
+                    prev_row["last_popularity_ts"] or prev_row["last_accessed"] or now
+                )
+                dt = max(0.0, now - last_pop_ts)
+                decayed_score = max(1e-9, float(prev_row["popularity_score"] or 1.0)) * math.exp(
+                    -self._decay_lambda * dt
+                )
+                if valid_token is not None and not _visitor_in_ring(prev_ring, valid_token):
+                    next_distinct = prev_distinct + 1
+                    next_score = decayed_score + 1.0
+                    next_visitors = _append_visitor_ring(prev_ring, valid_token)
+                else:
+                    next_distinct = prev_distinct
+                    next_score = max(1e-9, decayed_score)
+                    next_visitors = prev_ring
+                next_rank = math.log(next_score) + self._decay_lambda * (now - POPULARITY_EPOCH_T0)
+            else:
+                next_distinct = 1
+                next_score = 1.0
+                next_visitors = valid_token if valid_token is not None else b""
+                next_rank = self._decay_lambda * (now - POPULARITY_EPOCH_T0)
+
             conn.execute(
                 "DELETE FROM sky_patches WHERE grid_key = ?",
                 (grid_key,),
@@ -939,11 +1060,11 @@ class SpatialSqliteCache:
                     total_bytes,
                     now,
                     now,
-                    1,
-                    1.0,
+                    next_distinct,
+                    next_score,
                     now,
-                    initial_rank,
-                    initial_visitors,
+                    next_rank,
+                    next_visitors,
                 ),
             )
             if frame_rows:
@@ -957,7 +1078,7 @@ class SpatialSqliteCache:
                     frame_rows,
                 )
             self._prune_if_needed(conn, preserve_grid_key=grid_key)
-            self._incr_telemetry("unique_cold_misses", 1)
+            self._incr_telemetry(TelemetryMetric.UNIQUE_COLD_MISSES, 1)
             self._flush_telemetry_locked(conn)
 
         self._invalidate_grid_key_memory(grid_key)
@@ -978,7 +1099,7 @@ class SpatialSqliteCache:
         for mem_key, blob in mem_frame_entries:
             self._mem_cache.put(mem_key, blob)
         with self._visitors_lock:
-            self._mem_visitors[grid_key] = initial_visitors
+            self._mem_visitors[grid_key] = next_visitors
 
     def get_patch_byte_size(self, grid_key: str) -> int:
         """Return the stored compressed byte size of a cached sky patch.
@@ -1497,6 +1618,8 @@ class SpatialSqliteCache:
     def clear(self) -> None:
         """Delete all cached entries and telemetry counters across every SQLite table."""
         with self._telemetry_lock:
+            # Zero values in-place rather than dict.clear() so TelemetryMetric keys remain
+            # pre-populated for subsequent O(1) increments.
             for metric in self._telemetry_deltas:
                 self._telemetry_deltas[metric] = 0
         with self.connection() as conn:
@@ -1546,16 +1669,16 @@ class SpatialSqliteCache:
                 (max(1, int(top_n)),),
             ).fetchall()
 
-        counters = {m: 0 for m in TELEMETRY_METRICS}
+        counters: dict[str, int] = {str(m): 0 for m in TelemetryMetric}
         for row in counter_rows:
             name = str(row["metric"])
             if name in counters:
                 counters[name] = int(row["value"])
 
-        local_patch = counters["client_local_patch_hits"]
-        common_hits = counters["common_multi_user_hits"]
-        repeat_backend = counters["same_user_backend_repeats"]
-        cold_misses = counters["unique_cold_misses"]
+        local_patch = counters[TelemetryMetric.CLIENT_LOCAL_PATCH_HITS]
+        common_hits = counters[TelemetryMetric.COMMON_MULTI_USER_HITS]
+        repeat_backend = counters[TelemetryMetric.SAME_USER_BACKEND_REPEATS]
+        cold_misses = counters[TelemetryMetric.UNIQUE_COLD_MISSES]
         total_patch_events = local_patch + common_hits + repeat_backend + cold_misses
 
         def _pct(num: int, den: int) -> float:
