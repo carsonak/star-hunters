@@ -381,31 +381,38 @@ def assemble_wise_detector_planes(
     return data, flags, detector_bytes, flags_bytes
 
 
-def fetch_wise_fallback(
+@dataclass(frozen=True)
+class WiseRawBandPair:
+    """Downloaded raw WISE intensity + uncertainty FITS planes before WCS reprojection."""
+
+    band: int
+    mjd: float
+    image: np.ndarray
+    header: Any
+    uncertainty: np.ndarray
+    uncertainty_header: Any
+
+
+@dataclass(frozen=True)
+class WiseDownloadedPayload:
+    """Network-only WISE download bundle ready for CPU calibration and WCS reprojection."""
+
+    ra: float
+    dec: float
+    earliest_mjd: float
+    latest_mjd: float
+    exposure_count: int
+    bands: dict[int, WiseRawBandPair]
+
+
+def download_wise_band_exposures(
     ra: float,
     dec: float,
     fov_arcmin: float,
-    target_wcs_header: dict[str, Any],
     session: Any = requests,
     exposure_query: Callable[..., list[WiseExposure]] = query_wise_exposures,
-) -> WiseFallbackResult:
-    """Fetch, calibrate, and reproject the latest WISE W1/W2 images onto the 256x256 grid.
-
-    Args:
-        ra: Field center Right Ascension in degrees.
-        dec: Field center Declination in degrees.
-        fov_arcmin: Field of view in arcminutes.
-        target_wcs_header: Target FITS TAN WCS header dictionary.
-        session: HTTP session/module exposing ``.get(...)``.
-        exposure_query: Callable returning matching :class:`WiseExposure` rows.
-
-    Returns:
-        :class:`WiseFallbackResult` containing calibrated W1/W2 planes and mask.
-
-    Raises:
-        WiseFallbackError: If W1 or W2 exposures are missing, fail download, or
-            cannot be calibrated and reprojected.
-    """
+) -> WiseDownloadedPayload:
+    """Discover and download raw WISE W1/W2 intensity + uncertainty FITS cutouts (I/O only)."""
     exposures = [
         item for item in exposure_query(ra, dec, fov_arcmin, session=session) if item.band in (1, 2)
     ]
@@ -425,13 +432,11 @@ def fetch_wise_fallback(
     if 1 not in latest_exposure_by_band or 2 not in latest_exposure_by_band:
         raise WiseFallbackError("WISE archive did not provide both W1 (3.4 μm) and W2 (4.6 μm).")
 
-    t0 = time.perf_counter()
-    latest_by_band: dict[int, tuple[float, np.ndarray]] = {}
     for _band, exposure in latest_exposure_by_band.items():
         if not exposure.uncertainty_url:
             raise WiseFallbackError("WISE exposure is missing its uncertainty FITS URL.")
 
-    def _download_band_pair(band: int, exposure: WiseExposure) -> tuple[int, float, np.ndarray]:
+    def _download_only(band: int, exposure: WiseExposure) -> WiseRawBandPair:
         if session is requests:
             with ThreadPoolExecutor(max_workers=2) as pair_pool:
                 fut_img = pair_pool.submit(_download_fits, exposure.intensity_url, session)
@@ -443,43 +448,78 @@ def fetch_wise_fallback(
             uncertainty, uncertainty_header = _download_fits(
                 exposure.uncertainty_url or "", session=session
             )
-        calibrated = _to_mjy_sr(image, header, band)
-        projected = _reproject_to_target(calibrated, header, target_wcs_header)
-        uncertainty_mjy_sr = np.abs(
-            _to_mjy_sr(uncertainty, uncertainty_header, band, calibration_header=header)
+        return WiseRawBandPair(
+            band=band,
+            mjd=exposure.mjd,
+            image=image,
+            header=header,
+            uncertainty=uncertainty,
+            uncertainty_header=uncertainty_header,
         )
-        projected_uncertainty = _reproject_to_target(
-            uncertainty_mjy_sr, uncertainty_header, target_wcs_header
-        )
-        projected[~(np.isfinite(projected_uncertainty) & (projected_uncertainty > 0))] = np.nan
-        return band, exposure.mjd, projected
 
+    bands: dict[int, WiseRawBandPair] = {}
     if session is requests:
         with ThreadPoolExecutor(max_workers=2) as band_pool:
             band_futures = [
-                band_pool.submit(_download_band_pair, band, exp)
+                band_pool.submit(_download_only, band, exp)
                 for band, exp in latest_exposure_by_band.items()
             ]
             for fut in band_futures:
-                b, ep_mjd, proj = fut.result()
-                latest_by_band[b] = (ep_mjd, proj)
+                raw_pair = fut.result()
+                bands[raw_pair.band] = raw_pair
     else:
         for band, exposure in latest_exposure_by_band.items():
-            b, ep_mjd, proj = _download_band_pair(band, exposure)
-            latest_by_band[b] = (ep_mjd, proj)
+            bands[band] = _download_only(band, exposure)
 
-    _logger.info(
-        "WISE W1/W2 (%s) fallback downloaded & reprojected %d exposure(s) "
-        "for (%.4f, %.4f) in %.2fs",
-        IRSA_WISE_DATA_BASE_URL,
-        len(exposures),
-        ra,
-        dec,
-        time.perf_counter() - t0,
+    return WiseDownloadedPayload(
+        ra=ra,
+        dec=dec,
+        earliest_mjd=earliest_mjd,
+        latest_mjd=latest_mjd,
+        exposure_count=len(exposures),
+        bands=bands,
     )
+
+
+def reproject_wise_band_exposures(
+    downloaded: WiseDownloadedPayload,
+    target_wcs_header: dict[str, Any],
+) -> WiseFallbackResult:
+    """Calibrate and WCS-reproject downloaded WISE W1/W2 planes onto the 256x256 grid (CPU only)."""
+    t0 = time.perf_counter()
+
+    def _calibrate_and_project(raw_pair: WiseRawBandPair) -> tuple[int, float, np.ndarray]:
+        calibrated = _to_mjy_sr(raw_pair.image, raw_pair.header, raw_pair.band)
+        projected = _reproject_to_target(calibrated, raw_pair.header, target_wcs_header)
+        uncertainty_mjy_sr = np.abs(
+            _to_mjy_sr(
+                raw_pair.uncertainty,
+                raw_pair.uncertainty_header,
+                raw_pair.band,
+                calibration_header=raw_pair.header,
+            )
+        )
+        projected_uncertainty = _reproject_to_target(
+            uncertainty_mjy_sr, raw_pair.uncertainty_header, target_wcs_header
+        )
+        projected[~(np.isfinite(projected_uncertainty) & (projected_uncertainty > 0))] = np.nan
+        return raw_pair.band, raw_pair.mjd, projected
+
+    latest_by_band: dict[int, tuple[float, np.ndarray]] = {}
+    for _band, raw_pair in downloaded.bands.items():
+        b, ep_mjd, proj = _calibrate_and_project(raw_pair)
+        latest_by_band[b] = (ep_mjd, proj)
 
     data, flags, detector_bytes, flags_bytes = assemble_wise_detector_planes(
         latest_by_band[1][1], latest_by_band[2][1]
+    )
+    _logger.info(
+        "WISE W1/W2 (%s) calibrated & reprojected %d exposure(s) for (%.4f, %.4f) in %.2fs",
+        IRSA_WISE_DATA_BASE_URL,
+        downloaded.exposure_count,
+        downloaded.ra,
+        downloaded.dec,
+        time.perf_counter() - t0,
     )
     return WiseFallbackResult(
         detector_data=data,
@@ -488,8 +528,27 @@ def fetch_wise_fallback(
         flags_buffer=flags_bytes,
         wcs_header=dict(target_wcs_header),
         mjd=float(np.mean([latest_by_band[1][0], latest_by_band[2][0]])),
-        mjd_start=earliest_mjd,
-        mjd_end=latest_mjd,
+        mjd_start=downloaded.earliest_mjd,
+        mjd_end=downloaded.latest_mjd,
         available_detectors=[4, 5, 6],
-        exposure_count=len(exposures),
+        exposure_count=downloaded.exposure_count,
     )
+
+
+def fetch_wise_fallback(
+    ra: float,
+    dec: float,
+    fov_arcmin: float,
+    target_wcs_header: dict[str, Any],
+    session: Any = requests,
+    exposure_query: Callable[..., list[WiseExposure]] = query_wise_exposures,
+) -> WiseFallbackResult:
+    """Fetch, calibrate, and reproject the latest WISE W1/W2 images onto the 256x256 grid."""
+    downloaded = download_wise_band_exposures(
+        ra=ra,
+        dec=dec,
+        fov_arcmin=fov_arcmin,
+        session=session,
+        exposure_query=exposure_query,
+    )
+    return reproject_wise_band_exposures(downloaded, target_wcs_header=target_wcs_header)

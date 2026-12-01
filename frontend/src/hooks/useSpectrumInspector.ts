@@ -1,3 +1,4 @@
+import { rememberSessionToken, withSessionHeader } from '../services/sessionToken';
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { NotificationContextValue } from '../context/NotificationContext';
@@ -89,7 +90,9 @@ export function useSpectrumInspector({
         }
         const res = await fetch(`/api/v1/spectrum?${params.toString()}`, {
           signal: controller.signal,
+          headers: withSessionHeader(),
         });
+        rememberSessionToken(res);
         if (res.ok) {
           const payload = (await res.json()) as SpectrumPayload;
           if (payload && Array.isArray(payload.channels) && payload.channels.length > 0) {

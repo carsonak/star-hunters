@@ -45,7 +45,19 @@ Star Hunters turns this workflow into a fast, browser-based discovery tool with 
 | `SPHEREX_INGEST_BUDGET_S` | `8.0` | Total wall-clock budget (seconds) for SPHEREx cutout downloads per patch/spectrum before failing fast or falling back. |
 | `ARCHIVAL_RESOLVE_BUDGET_S` | `10.0` | Shared fail-fast deadline (seconds) across the `SPHEREx -> WISE -> SkyView` archival fallback chain. |
 | `IRSA_CIRCUIT_COOLDOWN_S` | `45.0` | Cooldown duration (seconds) for the shared IRSA outage circuit breaker. |
+| `COLD_MISS_RATE_LIMIT_PER_IP_PER_MIN` | `12` | Per-session (or strict per-IP when tokenless) cold-miss limit per minute (`0` disables all cold-miss limits). |
+| `COLD_MISS_IP_AGGREGATE_RATE_LIMIT_PER_MIN` | `30` | Aggregate per-IP cold-miss ceiling per minute across all sessions sharing an IP (prevents session-rotation bypass). |
+| `COLD_MISS_GLOBAL_RATE_LIMIT_PER_MIN` | `50` | Global cold-miss ceiling per minute across all callers. |
+| `SESSION_HMAC_SECRET` | Ephemeral per-process random key | Secret key used to HMAC-sign anonymous `X-SH-Session` tokens. Keep unset or in a gitignored `.env` locally; set via `fly secrets set` in production so tokens survive machine restarts/suspends. |
 | `PORT` | `8000` | HTTP listen port for FastAPI / Uvicorn. |
+
+> **Generating & Placing `SESSION_HMAC_SECRET`:**
+> - **Generate:** `python3 -c 'import secrets; print(secrets.token_hex(32))'`
+> - **Local development:** place it in a gitignored `.env` file at the repository root (see `.env.example`), or leave it unset to use an ephemeral per-process key.
+> - **Production (Fly.io):** store it as an encrypted Fly secret—**never** in `fly.toml` or git:
+>   ```bash
+>   fly secrets set SESSION_HMAC_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+>   ```
 
 ### Frontend Build & Runtime Logging Configuration
 | Variable / Override | Default | Description |

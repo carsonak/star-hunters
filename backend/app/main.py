@@ -22,6 +22,7 @@ from starlette.types import Scope
 
 from app.services.backend_service import ColdMissRateLimitError, StarHuntersBackendService
 from app.services.logging_config import configure_backend_logging
+from app.services.session_token import SESSION_HEADER, SessionTokenSigner
 from app.services.spectrum_extractor import SpectrumExtractionError
 
 _HTTP_CLIENT_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
@@ -166,9 +167,23 @@ def create_app(service: StarHuntersBackendService | None = None) -> FastAPI:
         allow_origins=["*"],
         allow_credentials=False,
         allow_methods=["GET", "HEAD", "OPTIONS"],
-        allow_headers=["Accept", "Content-Type", "Authorization", "X-Cache-Delta"],
-        expose_headers=["X-Binary-Dtype", "X-Patch-TTL-Seconds"],
+        allow_headers=["Accept", "Content-Type", "Authorization", "X-Cache-Delta", SESSION_HEADER],
+        expose_headers=["X-Binary-Dtype", "X-Patch-TTL-Seconds", SESSION_HEADER],
     )
+
+    session_signer = SessionTokenSigner()
+
+    @fastapi_app.middleware("http")
+    async def session_token_middleware(request: Request, call_next: Any) -> Response:
+        """Verify the anonymous session header and mint a fresh token when it is missing or bad."""
+        if not request.url.path.startswith("/api/"):
+            return await call_next(request)
+        session_id = session_signer.verify(request.headers.get(SESSION_HEADER))
+        request.state.session_id = session_id
+        response = await call_next(request)
+        if session_id is None:
+            response.headers[SESSION_HEADER] = session_signer.mint()
+        return response
 
     @fastapi_app.get("/health")
     async def health_check() -> dict[str, str]:
@@ -223,6 +238,7 @@ def create_app(service: StarHuntersBackendService | None = None) -> FastAPI:
                 fov=fov,
                 live_catalogs=live_catalogs,
                 client_ip=client_ip,
+                session_id=getattr(request.state, "session_id", None),
             )
         except ColdMissRateLimitError as exc:
             raise HTTPException(
@@ -321,6 +337,7 @@ def create_app(service: StarHuntersBackendService | None = None) -> FastAPI:
                 fov=fov,
                 live_catalogs=live_catalogs,
                 client_ip=_extract_client_ip(request),
+                session_id=getattr(request.state, "session_id", None),
                 user_agent=request.headers.get("user-agent"),
             )
         except ColdMissRateLimitError as exc:
@@ -405,6 +422,7 @@ def create_app(service: StarHuntersBackendService | None = None) -> FastAPI:
                 dec=dec,
                 label=label,
                 client_ip=_extract_client_ip(request),
+                session_id=getattr(request.state, "session_id", None),
             )
         except ColdMissRateLimitError as exc:
             raise HTTPException(

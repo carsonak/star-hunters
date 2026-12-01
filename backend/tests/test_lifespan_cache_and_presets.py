@@ -1515,7 +1515,9 @@ class LifespanCacheAndPresetsTests(unittest.TestCase):
         )
         with (
             patch("app.services.archival_resolver.DEFAULT_SPHEREX_HEDGE_DELAY_SECONDS", 0.05),
-            patch("app.services.archival_resolver.DEFAULT_ARCHIVAL_BUDGET_SECONDS", 0.4),
+            patch("app.services.archival_resolver.DEFAULT_SPHEREX_IO_TIMEOUT_SECONDS", 0.4),
+            patch("app.services.archival_resolver.DEFAULT_WISE_IO_TIMEOUT_SECONDS", 0.4),
+            patch("app.services.archival_resolver.DEFAULT_SKYVIEW_IO_TIMEOUT_SECONDS", 0.4),
         ):
             resolver.resolve_archival_patch_sync(
                 manifest=manifest,
@@ -1532,6 +1534,125 @@ class LifespanCacheAndPresetsTests(unittest.TestCase):
         wise_t = dict(events)["wise_start"]
         self.assertGreaterEqual(wise_t, 0.04)
         self.assertLess(wise_t, 0.22)
+
+    def test_wise_has_independent_io_timeout_and_cpu_work_does_not_burn_io_budget(self) -> None:
+        from unittest.mock import MagicMock
+
+        from app.services.archival_resolver import ArchivalResolver
+
+        def slow_spherex_one_epoch(**_kw: object) -> list[object]:
+            # Consumes nearly all of SPHEREx's 0.12s I/O timeout
+            time.sleep(0.10)
+            return ["stub_cutout"]
+
+        def slow_cpu_coadder(*_args: object, **_kw: object) -> object:
+            # Pure CPU work taking 0.20s (> I/O timeout!), returning 1 epoch so WISE is needed
+            time.sleep(0.20)
+            ep = MagicMock()
+            ep.epoch_id = "ep_1"
+            ep.detector_buffer = b"\x00" * 16
+            ep.flags_buffer = b"\x00" * 4
+            ep.mjd = 60500.0
+            ep.available_detectors = [1, 2]
+            coadd = MagicMock()
+            coadd.epochs = [ep]
+            coadd.needs_wise_fallback = True
+            coadd.baseline_days = 0.0
+            return coadd
+
+        def wise_within_own_budget(**_kw: object) -> object:
+            # Takes 0.14s (> SPHEREx's leftover 0.02s, and starts after 0.20s CPU coadd),
+            # yet succeeds because WISE has its own independent 0.25s I/O timeout!
+            time.sleep(0.14)
+            w = MagicMock()
+            w.detector_buffer = b"\x00" * 16
+            w.flags_buffer = b"\x00" * 4
+            w.mjd = 60200.0
+            w.mjd_start = 59000.0
+            w.mjd_end = 60200.0
+            w.available_detectors = [4, 5, 6]
+            w.baseline_days = 1200.0
+            return w
+
+        manifest = build_sky_patch_manifest_payload(ra=88.0, dec=12.0, fov_arcmin=5.0)
+        resolver = ArchivalResolver(
+            spherex_cutout_fetcher=slow_spherex_one_epoch,
+            spherex_coadder=slow_cpu_coadder,
+            wise_fallback_fetcher=wise_within_own_budget,
+            skyview_fallback_fetcher=lambda **_kw: [],
+        )
+        with (
+            patch("app.services.archival_resolver.DEFAULT_SPHEREX_HEDGE_DELAY_SECONDS", 0.20),
+            patch("app.services.archival_resolver.DEFAULT_SPHEREX_IO_TIMEOUT_SECONDS", 0.12),
+            patch("app.services.archival_resolver.DEFAULT_WISE_IO_TIMEOUT_SECONDS", 0.25),
+            patch("app.services.archival_resolver.DEFAULT_SKYVIEW_IO_TIMEOUT_SECONDS", 0.25),
+        ):
+            resolved, _frames = asyncio.run(
+                resolver.resolve_archival_patch_async(
+                    manifest=manifest,
+                    grid_key="ra88.00_dec12.00_fov5.0",
+                    ra=88.0,
+                    dec=12.0,
+                    fov=5.0,
+                    fallback_frames={},
+                )
+            )
+
+        self.assertEqual(resolved["data_source_summary"]["primary_mission"], "WISE")
+        self.assertTrue(resolved["data_source_summary"]["uses_wise_fallback"])
+        self.assertEqual(len(resolved["epochs"]), 2)
+
+    def test_forced_spectrum_io_timeout_excludes_cpu_queue_and_extraction(self) -> None:
+        base_spec = build_sky_patch_manifest_payload(ra=10.0, dec=20.0, fov_arcmin=5.0)
+        _ = base_spec
+        from app.services.synthetic_patch import build_spectrum_payload
+
+        def fast_io_fetcher(**_kw: object) -> list[object]:
+            time.sleep(0.03)
+            return ["cutout_1"]
+
+        def heavy_cpu_extractor(**_kw: object) -> dict[str, object]:
+            # 0.22s CPU work exceeds the 0.10s network I/O timeout, yet must NOT time out!
+            time.sleep(0.22)
+            return build_spectrum_payload(ra=10.0, dec=20.0, source_label="CPU Heavy Target")
+
+        svc = StarHuntersBackendService(
+            cache=self.cache,
+            enable_archival_data=False,
+            spherex_cutout_fetcher=fast_io_fetcher,
+            spectrum_extractor=heavy_cpu_extractor,
+            cold_miss_rate_limit_per_min=0,
+        )
+        result = asyncio.run(
+            svc.get_forced_spectrum_async(
+                ra=10.0,
+                dec=20.0,
+                label="CPU Heavy Target",
+                timeout_s=0.10,
+                cpu_runaway_timeout_s=2.0,
+            )
+        )
+        self.assertEqual(result["source_label"], "CPU Heavy Target")
+        self.assertEqual(len(result["channels"]), 102)
+
+        # Conversely, a stalled network I/O call MUST time out at timeout_s (0.06s)
+        stalled_svc = StarHuntersBackendService(
+            cache=self.cache,
+            enable_archival_data=False,
+            spherex_cutout_fetcher=lambda **_kw: (time.sleep(0.40), [])[1],
+            spectrum_extractor=heavy_cpu_extractor,
+            cold_miss_rate_limit_per_min=0,
+        )
+        with self.assertRaises(TimeoutError):
+            asyncio.run(
+                stalled_svc.get_forced_spectrum_async(
+                    ra=22.0,
+                    dec=-15.0,
+                    label="Stalled Network Target",
+                    timeout_s=0.06,
+                    cpu_runaway_timeout_s=2.0,
+                )
+            )
 
     def test_global_cold_miss_limit_and_catalogs_patch_dedup(self) -> None:
         from app.services.backend_service import ColdMissRateLimiter

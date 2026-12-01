@@ -45,7 +45,7 @@ export const SpectraModal: React.FC = () => {
     const w = 960;
     const h = 158;
     const padL = 48;
-    const padR = 16;
+    const padR = 28;
     const padT = 14;
     const padB = 26;
     const minLam = 0.75;

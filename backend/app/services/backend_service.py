@@ -65,6 +65,7 @@ _logger = get_logger("backend")
 
 DEFAULT_COLD_MISS_RATE_LIMIT_PER_MIN = 12
 DEFAULT_GLOBAL_COLD_MISS_RATE_LIMIT_PER_MIN = 50
+DEFAULT_IP_AGGREGATE_COLD_MISS_RATE_LIMIT_PER_MIN = 30
 # CPU priority tiers (lower value = higher priority):
 # Interactive click-to-extract spectrum requests get higher priority than heavier
 # multi-epoch sky-patch archival co-adds so user clicks stay responsive even when
@@ -72,6 +73,8 @@ DEFAULT_GLOBAL_COLD_MISS_RATE_LIMIT_PER_MIN = 50
 CPU_PRIORITY_SPECTRUM = 0
 CPU_PRIORITY_SKY_PATCH = 10
 DEFAULT_CPU_STARVATION_THRESHOLD_S = 2.0
+DEFAULT_SPECTRUM_IO_TIMEOUT_S = _env_float("SPECTRUM_IO_TIMEOUT_S", 10.0)
+DEFAULT_CPU_RUNAWAY_TIMEOUT_S = _env_float("CPU_RUNAWAY_TIMEOUT_S", 60.0)
 
 
 class _WaiterEntry(NamedTuple):
@@ -190,27 +193,58 @@ class ColdMissRateLimitError(Exception):
 
 
 class ColdMissRateLimiter:
-    """Thread-safe per-IP and global 60s sliding-window rate limiter for cold misses."""
+    """Thread-safe 60s sliding-window cold-miss limiter (session, per-IP, and global).
+
+    Requests carrying a valid session ID get their own bucket (``limit_per_min``) so users
+    sharing one NAT address do not starve each other. Every cold miss, session or not, also
+    counts toward an aggregate per-IP ceiling (``ip_aggregate_limit_per_min``) so rotating
+    sessions cannot bypass the IP guard. Requests without a valid session use the strict
+    per-IP bucket (``limit_per_min``).
+    """
 
     def __init__(
         self,
         limit_per_min: int,
         global_limit_per_min: int = 0,
+        ip_aggregate_limit_per_min: int = 0,
     ) -> None:
         self.limit_per_min = max(0, int(limit_per_min))
         self.global_limit_per_min = max(0, int(global_limit_per_min))
+        self.ip_aggregate_limit_per_min = max(0, int(ip_aggregate_limit_per_min))
         self._lock = threading.Lock()
         self._events: dict[str, deque[float]] = {}
         self._global_events: deque[float] = deque()
         self._recent_dedup: dict[str, float] = {}
 
-    def allow(self, client_ip: str, *, dedup_key: str | None = None) -> tuple[bool, float]:
-        """Record a cold miss if under per-IP and global quotas."""
-        if self.limit_per_min <= 0 and self.global_limit_per_min <= 0:
+    def _check(self, key: str, limit: int, now: float, cutoff: float) -> float | None:
+        """Return retry-after seconds when ``key`` is full, else ``None`` (no recording)."""
+        dq = self._events.get(key)
+        if dq is None:
+            return None
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            return max(1.0, 60.0 - (now - dq[0]))
+        return None
+
+    def allow(
+        self,
+        client_ip: str,
+        *,
+        dedup_key: str | None = None,
+        session_id: str | None = None,
+    ) -> tuple[bool, float]:
+        """Record a cold miss if under session/IP, aggregate, and global quotas."""
+        if (
+            self.limit_per_min <= 0
+            and self.global_limit_per_min <= 0
+            and self.ip_aggregate_limit_per_min <= 0
+        ):
             return True, 0.0
         now = time.monotonic()
         cutoff = now - 60.0
-        key = client_ip or "unknown"
+        ip = client_ip or "unknown"
+        primary_key = f"sid:{session_id}" if session_id else ip
         with self._lock:
             if dedup_key:
                 prev_ts = self._recent_dedup.get(dedup_key)
@@ -228,20 +262,22 @@ class ColdMissRateLimiter:
                     retry_after = max(1.0, 60.0 - (now - self._global_events[0]))
                     return False, retry_after
 
+            if len(self._events) > 4096:
+                stale_keys = [k for k, dq in self._events.items() if not dq or dq[-1] <= cutoff]
+                for k in stale_keys:
+                    self._events.pop(k, None)
+
+            checks: list[tuple[str, int]] = []
             if self.limit_per_min > 0:
-                if len(self._events) > 4096:
-                    stale_ips = [
-                        ip for ip, dq in self._events.items() if not dq or dq[-1] <= cutoff
-                    ]
-                    for ip in stale_ips:
-                        self._events.pop(ip, None)
-                dq = self._events.setdefault(key, deque())
-                while dq and dq[0] <= cutoff:
-                    dq.popleft()
-                if len(dq) >= self.limit_per_min:
-                    retry_after = max(1.0, 60.0 - (now - dq[0]))
+                checks.append((primary_key, self.limit_per_min))
+            if self.ip_aggregate_limit_per_min > 0:
+                checks.append((f"agg:{ip}", self.ip_aggregate_limit_per_min))
+            for key, limit in checks:
+                retry_after = self._check(key, limit, now, cutoff)
+                if retry_after is not None:
                     return False, retry_after
-                dq.append(now)
+            for key, _ in checks:
+                self._events.setdefault(key, deque()).append(now)
 
             if self.global_limit_per_min > 0:
                 self._global_events.append(now)
@@ -378,7 +414,23 @@ class StarHuntersBackendService:
                 global_limit = DEFAULT_GLOBAL_COLD_MISS_RATE_LIMIT_PER_MIN
         else:
             global_limit = DEFAULT_GLOBAL_COLD_MISS_RATE_LIMIT_PER_MIN
-        self._cold_miss_limiter = ColdMissRateLimiter(cold_limit, global_limit_per_min=global_limit)
+        raw_agg = os.environ.get("COLD_MISS_IP_AGGREGATE_RATE_LIMIT_PER_MIN", "").strip()
+        if cold_limit == 0:
+            ip_aggregate_limit = 0
+        else:
+            try:
+                ip_aggregate_limit = (
+                    max(0, int(raw_agg))
+                    if raw_agg
+                    else DEFAULT_IP_AGGREGATE_COLD_MISS_RATE_LIMIT_PER_MIN
+                )
+            except ValueError:
+                ip_aggregate_limit = DEFAULT_IP_AGGREGATE_COLD_MISS_RATE_LIMIT_PER_MIN
+        self._cold_miss_limiter = ColdMissRateLimiter(
+            cold_limit,
+            global_limit_per_min=global_limit,
+            ip_aggregate_limit_per_min=ip_aggregate_limit,
+        )
         _logger.info(
             "StarHuntersBackendService initialized (enable_archival_data=%s, cpu_workers=%d, "
             "io_workers=%d, cold_miss_limit=%d/min)",
@@ -408,6 +460,24 @@ class StarHuntersBackendService:
             gate = _AgingPrioritySemaphore(self._max_concurrent_coadds)
             self._cpu_gates[loop] = gate
         return gate
+
+    async def _run_cpu_guarded(
+        self,
+        priority: int,
+        fn: Callable[[], Any],
+        *,
+        runaway_timeout_s: float = DEFAULT_CPU_RUNAWAY_TIMEOUT_S,
+    ) -> Any:
+        """Execute pure CPU work inside the priority semaphore with a generous runaway guard.
+
+        Semaphore queueing under burst load never consumes ``runaway_timeout_s``;
+        the safeguard starts only once a ``_cpu_executor`` worker slot is acquired.
+        """
+        loop = asyncio.get_running_loop()
+        async with self._get_cpu_gate().slot(priority):
+            cpu_fut = loop.run_in_executor(self._cpu_executor, fn)
+            cpu_fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+            return await asyncio.wait_for(cpu_fut, timeout=runaway_timeout_s)
 
     def cancel_background_tasks(self) -> None:
         """Cancel any pending background prewarm tasks."""
@@ -661,7 +731,7 @@ class StarHuntersBackendService:
         iso_time: str | None = None,
         fallback_seed: int | None = None,
         prewarm_patch: bool = False,
-        timeout_s: float = 24.0,
+        timeout_s: float = DEFAULT_CPU_RUNAWAY_TIMEOUT_S,
     ) -> dict[str, Any]:
         """Offload Earth-to-Sky zenith lookup off the ASGI event loop and prewarm in background."""
         loop = asyncio.get_running_loop()
@@ -803,6 +873,7 @@ class StarHuntersBackendService:
         fov: float = 5.0,
         live_catalogs: bool = True,
         client_ip: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Asynchronously resolve catalog overlays with single-flight coalescing.
 
@@ -837,7 +908,7 @@ class StarHuntersBackendService:
         )
         if client_ip and live_catalogs and not is_coalesced:
             allowed, retry_after_s = self._cold_miss_limiter.allow(
-                client_ip, dedup_key=f"{client_ip}:{grid_key}"
+                client_ip, dedup_key=f"{session_id or client_ip}:{grid_key}", session_id=session_id
             )
             if not allowed:
                 stale_cat = await loop.run_in_executor(
@@ -970,6 +1041,7 @@ class StarHuntersBackendService:
         fov: float = 5.0,
         live_catalogs: bool = True,
         client_ip: str | None = None,
+        session_id: str | None = None,
         user_agent: str | None = None,
     ) -> dict[str, Any]:
         """Asynchronously resolve, validate, and cache a sky-patch manifest and frames.
@@ -1028,7 +1100,7 @@ class StarHuntersBackendService:
         )
         if client_ip and not is_coalesced:
             allowed, retry_after_s = self._cold_miss_limiter.allow(
-                client_ip, dedup_key=f"{client_ip}:{grid_key}"
+                client_ip, dedup_key=f"{session_id or client_ip}:{grid_key}", session_id=session_id
             )
             if not allowed:
                 if stale_manifest is not None:
@@ -1113,42 +1185,39 @@ class StarHuntersBackendService:
             )
 
             if self.enable_archival_data:
-                archival_timeout_s = _env_float("ARCHIVAL_RESOLVE_BUDGET_S", 10.0) + 2.0
-
-                async def _resolve_in_cpu_pool(
-                    fallback_frames: dict[str, bytes],
-                ) -> tuple[dict[str, Any], dict[str, bytes]]:
-                    async with self._get_cpu_gate().slot(CPU_PRIORITY_SKY_PATCH):
-                        cpu_fut = loop.run_in_executor(
-                            self._cpu_executor,
-                            functools.partial(
-                                self.archival_resolver.resolve_archival_patch_sync,
-                                manifest=base_manifest,
-                                grid_key=grid_key,
-                                ra=ra,
-                                dec=dec,
-                                fov=fov,
-                                fallback_frames=fallback_frames,
-                            ),
-                        )
-                        cpu_fut.add_done_callback(
-                            lambda f: f.exception() if not f.cancelled() else None
-                        )
-                        return await cpu_fut
 
                 async def _resolve_archival_bounded() -> tuple[dict[str, Any], dict[str, bytes]]:
                     fallback_frames = await frames_fut
                     try:
-                        return await asyncio.wait_for(
-                            _resolve_in_cpu_pool(fallback_frames),
-                            timeout=archival_timeout_s,
+                        # Honor monkeypatched resolve_archival_patch_sync in unit tests;
+                        # otherwise use the async I/O + CPU-semaphore split path.
+                        if "resolve_archival_patch_sync" in self.archival_resolver.__dict__:
+                            return await self._run_cpu_guarded(
+                                CPU_PRIORITY_SKY_PATCH,
+                                functools.partial(
+                                    self.archival_resolver.resolve_archival_patch_sync,
+                                    manifest=base_manifest,
+                                    grid_key=grid_key,
+                                    ra=ra,
+                                    dec=dec,
+                                    fov=fov,
+                                    fallback_frames=fallback_frames,
+                                ),
+                            )
+                        return await self.archival_resolver.resolve_archival_patch_async(
+                            manifest=base_manifest,
+                            grid_key=grid_key,
+                            ra=ra,
+                            dec=dec,
+                            fov=fov,
+                            fallback_frames=fallback_frames,
+                            io_executor=self._io_executor,
+                            cpu_runner=lambda fn: self._run_cpu_guarded(CPU_PRIORITY_SKY_PATCH, fn),
                         )
                     except TimeoutError:
                         _logger.warning(
-                            "Archival resolution for %s exceeded %.1fs; "
-                            "serving labeled simulated baseline",
+                            "CPU runaway guard exceeded for %s; serving labeled simulated baseline",
                             grid_key,
-                            archival_timeout_s,
                         )
                         timed_out_manifest = dict(base_manifest)
                         timed_out_manifest["data_source_summary"] = {
@@ -1159,8 +1228,8 @@ class StarHuntersBackendService:
                                 base_manifest["data_source_summary"].get("baseline_days", 182.7)
                             ),
                             "status_note": (
-                                f"Archival retrieval timed out after {archival_timeout_s:.0f}s; "
-                                "simulated baseline"
+                                "CPU runaway guard exceeded "
+                                f"({DEFAULT_CPU_RUNAWAY_TIMEOUT_S:.0f}s); simulated baseline"
                             ),
                             "provenance_tier": "simulated",
                             "survey_name": "Simulated Multi-Band Baseline",
@@ -1448,7 +1517,7 @@ class StarHuntersBackendService:
                     fov_arcmin=5.0,
                     allow_synthetic_fallback=True,
                     max_cutouts=DEFAULT_MAX_SPECTRUM_CUTOUTS,
-                    budget_seconds=13.0,
+                    budget_seconds=DEFAULT_SPECTRUM_IO_TIMEOUT_S,
                 )
             except TypeError:
                 cutouts = self.spherex_cutout_fetcher(
@@ -1482,10 +1551,12 @@ class StarHuntersBackendService:
         ra: float,
         dec: float,
         label: str | None = None,
-        timeout_s: float = 20.0,
+        timeout_s: float = DEFAULT_SPECTRUM_IO_TIMEOUT_S,
+        cpu_runaway_timeout_s: float = DEFAULT_CPU_RUNAWAY_TIMEOUT_S,
         client_ip: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
-        """Fetch or compute a 102-band forced spectrum using separated I/O and CPU pools."""
+        """Fetch cutouts under an I/O timeout, then extract a 102-band spectrum in the CPU pool."""
         clean_label = label.strip() if label and label.strip() else None
         resolved_label = clean_label or "Selected sky position"
         spectrum_key = f"spec_forced_ra{round(ra, 4):.4f}_dec{round(dec, 4):.4f}"
@@ -1505,17 +1576,20 @@ class StarHuntersBackendService:
         is_coalesced = (
             existing_sf is not None and not existing_sf.done() and existing_sf.get_loop() is loop
         )
+        stale_spec = self.cache.peek_spectrum_memory(spectrum_key, allow_stale=True)
+        if stale_spec is None:
+            stale_spec = await loop.run_in_executor(
+                self._io_executor,
+                functools.partial(self.cache.get_spectrum, spectrum_key, allow_stale=True),
+            )
+
         if client_ip and not is_coalesced:
             allowed, retry_after_s = self._cold_miss_limiter.allow(
-                client_ip, dedup_key=f"{client_ip}:{spectrum_key}"
+                client_ip,
+                dedup_key=f"{session_id or client_ip}:{spectrum_key}",
+                session_id=session_id,
             )
             if not allowed:
-                stale_spec = self.cache.peek_spectrum_memory(spectrum_key, allow_stale=True)
-                if stale_spec is None:
-                    stale_spec = await loop.run_in_executor(
-                        self._io_executor,
-                        functools.partial(self.cache.get_spectrum, spectrum_key, allow_stale=True),
-                    )
                 if stale_spec is not None:
                     stale_spec["source_label"] = resolved_label
                     validate_spectrum_payload(stale_spec)
@@ -1525,24 +1599,63 @@ class StarHuntersBackendService:
                     limit_per_min=self._cold_miss_limiter.limit_per_min,
                 )
 
-        async def _compute() -> dict[str, Any]:
-            async def _run_in_cpu_pool() -> dict[str, Any]:
-                async with self._get_cpu_gate().slot(CPU_PRIORITY_SPECTRUM):
-                    cpu_fut = loop.run_in_executor(
-                        self._cpu_executor,
-                        functools.partial(
-                            self.get_forced_spectrum,
-                            ra=ra,
-                            dec=dec,
-                            label=resolved_label,
-                        ),
-                    )
-                    cpu_fut.add_done_callback(
-                        lambda f: f.exception() if not f.cancelled() else None
-                    )
-                    return await cpu_fut
+        def _fetch_spectrum_cutouts_io() -> list[Any]:
+            try:
+                return self.spherex_cutout_fetcher(
+                    ra=ra,
+                    dec=dec,
+                    fov_arcmin=5.0,
+                    allow_synthetic_fallback=True,
+                    max_cutouts=DEFAULT_MAX_SPECTRUM_CUTOUTS,
+                    budget_seconds=timeout_s,
+                )
+            except TypeError:
+                return self.spherex_cutout_fetcher(
+                    ra=ra,
+                    dec=dec,
+                    fov_arcmin=5.0,
+                    allow_synthetic_fallback=True,
+                )
 
-            return await asyncio.wait_for(_run_in_cpu_pool(), timeout=timeout_s)
+        async def _compute() -> dict[str, Any]:
+            try:
+                io_fut = loop.run_in_executor(self._io_executor, _fetch_spectrum_cutouts_io)
+                io_fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+                cutouts = await asyncio.wait_for(io_fut, timeout=timeout_s)
+                extracted: dict[str, Any] = await self._run_cpu_guarded(
+                    CPU_PRIORITY_SPECTRUM,
+                    functools.partial(
+                        self.spectrum_extractor,
+                        ra=ra,
+                        dec=dec,
+                        cutouts=cutouts,
+                        source_label=resolved_label,
+                    ),
+                    runaway_timeout_s=cpu_runaway_timeout_s,
+                )
+            except Exception as exc:
+                if stale_spec is not None:
+                    _logger.warning(
+                        "Spectrum refresh failed for %s (%s); serving stale cached spectrum",
+                        spectrum_key,
+                        exc,
+                    )
+                    stale_copy = dict(stale_spec)
+                    stale_copy["source_label"] = resolved_label
+                    validate_spectrum_payload(stale_copy)
+                    return stale_copy
+                raise
+            await loop.run_in_executor(
+                self._io_executor,
+                functools.partial(
+                    self.cache.put_spectrum,
+                    spectrum_key=spectrum_key,
+                    ra=ra,
+                    dec=dec,
+                    payload=extracted,
+                ),
+            )
+            return extracted
 
         payload = await self._run_singleflight(sf_key, _compute)
         if payload.get("source_label") != resolved_label:

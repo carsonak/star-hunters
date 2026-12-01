@@ -26,7 +26,16 @@ from app.models.contracts import (
 from app.services.logging_config import get_logger
 
 SKYVIEW_IMAGE_URL = "https://skyview.gsfc.nasa.gov/cgi-bin/images"
-SKYVIEW_TIMEOUT = 25.0
+SKYVIEW_CONNECT_TIMEOUT = 3.5
+SKYVIEW_TIMEOUT = 10.0
+
+
+def _skyview_request_timeout(session: Any) -> float | tuple[float, float]:
+    """Use bounded ``(connect, read)`` tuple for live ``requests``, scalar for mocks."""
+    if session is requests:
+        return (SKYVIEW_CONNECT_TIMEOUT, SKYVIEW_TIMEOUT)
+    return SKYVIEW_TIMEOUT
+
 
 SKYVIEW_DEFAULT_SURVEYS: tuple[tuple[str, str, str, float], ...] = (
     ("dss2_red", "DSS2 Red", "NASA SkyView DSS2 Red (0.65 um)", 49353.0),
@@ -127,7 +136,9 @@ def _download_skyview_fits(
         "Projection": "Tan",
         "Return": "FITS",
     }
-    response = session.get(SKYVIEW_IMAGE_URL, params=params, timeout=SKYVIEW_TIMEOUT)
+    response = session.get(
+        SKYVIEW_IMAGE_URL, params=params, timeout=_skyview_request_timeout(session)
+    )
     response.raise_for_status()
     return _parse_fits_2d(response.content, survey=survey)
 
@@ -167,36 +178,29 @@ def _assemble_skyview_cube(
     return cube, flags, det_bytes, flag_bytes
 
 
-def fetch_skyview_fallback(
+@dataclass(frozen=True)
+class SkyViewDownloadedPlate:
+    """Raw downloaded SkyView survey FITS array and header prior to WCS reprojection."""
+
+    epoch_id: str
+    survey: str
+    label: str
+    mjd: float
+    raw_image: np.ndarray
+    source_header: Any
+
+
+def download_skyview_plates(
     ra: float,
     dec: float,
     fov_arcmin: float,
-    target_wcs_header: dict[str, Any] | None = None,
     session: Any = requests,
     downloader: Callable[..., tuple[np.ndarray, Any]] = _download_skyview_fits,
-) -> list[SkyViewEpochResult]:
-    """Fetch SkyView archival optical/NIR FITS plates onto the 256x256 TAN grid.
-
-    Args:
-        ra: Field center Right Ascension in degrees.
-        dec: Field center Declination in degrees.
-        fov_arcmin: Field of view in arcminutes.
-        target_wcs_header: Optional target FITS WCS header for bilinear
-            reprojection onto the canonical 256x256 grid.
-        session: HTTP session/module exposing ``.get(...)``.
-        downloader: Callable fetching ``(image_2d, header)`` for a survey.
-
-    Returns:
-        List of :class:`SkyViewEpochResult` entries (DSS2 Red/IR, or legacy DSS).
-
-    Raises:
-        SkyViewFallbackError: If no usable archival plates could be retrieved.
-    """
-    t0 = time.perf_counter()
+) -> list[SkyViewDownloadedPlate]:
+    """Download raw SkyView optical/NIR FITS plates without running CPU WCS reprojection."""
     surveys_to_fetch = list(SKYVIEW_DEFAULT_SURVEYS)
 
-    def _fetch_one(spec: tuple[str, str, str, float]) -> SkyViewEpochResult | None:
-        """Fetch, reproject, normalize, and pack a single SkyView survey plate."""
+    def _download_one(spec: tuple[str, str, str, float]) -> SkyViewDownloadedPlate | None:
         epoch_id, survey, label, mjd = spec
         try:
             raw_img, src_hdr = downloader(ra, dec, fov_arcmin, survey, session=session)
@@ -210,7 +214,47 @@ def fetch_skyview_fallback(
                 exc,
             )
             return None
+        return SkyViewDownloadedPlate(
+            epoch_id=epoch_id,
+            survey=survey,
+            label=label,
+            mjd=mjd,
+            raw_image=raw_img,
+            source_header=src_hdr,
+        )
 
+    if session is requests and downloader is _download_skyview_fits:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            raw_results = list(pool.map(_download_one, surveys_to_fetch))
+    else:
+        raw_results = [_download_one(spec) for spec in surveys_to_fetch]
+
+    downloaded = [plate for plate in raw_results if plate is not None]
+    if not downloaded:
+        dss_fallback = _download_one(("skyview_dss", "DSS", "NASA SkyView DSS", 47000.0))
+        if dss_fallback is not None:
+            downloaded.append(dss_fallback)
+
+    if not downloaded:
+        raise SkyViewFallbackError(
+            f"NASA SkyView returned no usable archival plates for ({ra:.4f}, {dec:.4f})."
+        )
+    return downloaded
+
+
+def reproject_skyview_plates(
+    plates: list[SkyViewDownloadedPlate],
+    target_wcs_header: dict[str, Any] | None = None,
+    *,
+    ra: float = 0.0,
+    dec: float = 0.0,
+) -> list[SkyViewEpochResult]:
+    """Reproject, normalize, and pack downloaded SkyView plates onto the 256x256 TAN grid."""
+    t0 = time.perf_counter()
+    valid_epochs: list[SkyViewEpochResult] = []
+    for plate in plates:
+        raw_img = plate.raw_image
+        src_hdr = plate.source_header
         if target_wcs_header is not None and src_hdr and "CTYPE1" in src_hdr:
             try:
                 reprojected, footprint = reproject_interp(
@@ -229,38 +273,26 @@ def fetch_skyview_fallback(
             norm_plane, invalid = _normalize_skyview_plate(raw_img)
 
         if norm_plane.shape != (GRID_HEIGHT, GRID_WIDTH):
-            return None
+            continue
 
         cube, flags, det_bytes, flag_bytes = _assemble_skyview_cube(
             norm_plane,
             invalid,
             detector_channels=(0, 1),
         )
-        return SkyViewEpochResult(
-            epoch_id=epoch_id,
-            survey=survey,
-            label=label,
-            mjd=mjd,
-            detector_data=cube,
-            detector_buffer=det_bytes,
-            flags_mask=flags,
-            flags_buffer=flag_bytes,
-            available_detectors=[1, 2],
+        valid_epochs.append(
+            SkyViewEpochResult(
+                epoch_id=plate.epoch_id,
+                survey=plate.survey,
+                label=plate.label,
+                mjd=plate.mjd,
+                detector_data=cube,
+                detector_buffer=det_bytes,
+                flags_mask=flags,
+                flags_buffer=flag_bytes,
+                available_detectors=[1, 2],
+            )
         )
-
-    results: list[SkyViewEpochResult | None]
-    if session is requests and downloader is _download_skyview_fits:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(_fetch_one, surveys_to_fetch))
-    else:
-        results = [_fetch_one(spec) for spec in surveys_to_fetch]
-
-    valid_epochs = [res for res in results if res is not None]
-    if not valid_epochs:
-        # Last-resort single legacy DSS plate attempt (covers full sky when DSS2 fails)
-        dss_fallback = _fetch_one(("skyview_dss", "DSS", "NASA SkyView DSS", 47000.0))
-        if dss_fallback is not None:
-            valid_epochs.append(dss_fallback)
 
     if not valid_epochs:
         raise SkyViewFallbackError(
@@ -268,7 +300,7 @@ def fetch_skyview_fallback(
         )
 
     _logger.info(
-        "SkyView (%s) archival fallback retrieved %d plate(s) for (%.4f, %.4f) in %.2fs",
+        "SkyView (%s) archival fallback reprojected %d plate(s) for (%.4f, %.4f) in %.2fs",
         SKYVIEW_IMAGE_URL,
         len(valid_epochs),
         ra,
@@ -276,6 +308,25 @@ def fetch_skyview_fallback(
         time.perf_counter() - t0,
     )
     return valid_epochs
+
+
+def fetch_skyview_fallback(
+    ra: float,
+    dec: float,
+    fov_arcmin: float,
+    target_wcs_header: dict[str, Any] | None = None,
+    session: Any = requests,
+    downloader: Callable[..., tuple[np.ndarray, Any]] = _download_skyview_fits,
+) -> list[SkyViewEpochResult]:
+    """Fetch SkyView archival optical/NIR FITS plates onto the 256x256 TAN grid."""
+    plates = download_skyview_plates(
+        ra=ra,
+        dec=dec,
+        fov_arcmin=fov_arcmin,
+        session=session,
+        downloader=downloader,
+    )
+    return reproject_skyview_plates(plates, target_wcs_header=target_wcs_header, ra=ra, dec=dec)
 
 
 def inject_solar_system_ephemeris_overlay(

@@ -1,3 +1,4 @@
+import { rememberSessionToken, withSessionHeader } from './sessionToken.ts';
 import type {
   BinaryDtype,
   CatalogsResponse,
@@ -125,10 +126,12 @@ async function fetchWithTimeout(
   }, timeoutMs);
 
   try {
-    const init: RequestInit = headers
-      ? { signal: controller.signal, headers }
+    const mergedHeaders = withSessionHeader(headers);
+    const init: RequestInit = mergedHeaders
+      ? { signal: controller.signal, headers: mergedHeaders }
       : { signal: controller.signal };
     const res = await fetchImpl(input, init);
+    rememberSessionToken(res);
     if (signal?.aborted) {
       const abortErr = new Error('Aborted');
       abortErr.name = 'AbortError';
